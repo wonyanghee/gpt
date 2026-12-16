@@ -9,6 +9,8 @@
     "allowShort": true,
     "timezone": "America/New_York",
     "dailyMaxLossPct": 3.0,
+    "dailyLossBasis": "equity",
+    "tradingDayResetHourNY": 17,
     "minComprehensiveScore": 65,
     "rolloverBlackoutKST": {
       "enabled": true,
@@ -86,7 +88,9 @@
     "tp2RR": 3.5,
     "usePrevCandleStop": true,
     "moveLegBToBreakEvenOnTp1": true,
-    "breakEvenBufferPoints": 5
+    "breakEvenBufferPoints": 5,
+    "maxOpenSetsPerSymbol": 1,
+    "skipIfMinLotExceedsRisk": true
   },
   "aiAgent": {
     "enabled": true,

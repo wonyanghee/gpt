@@ -42,11 +42,12 @@ class ComprehensiveAIAgent:
         return json.loads(m.group(0))
 
     def _call_gemini(self, payload_text: str, chart_path: Optional[Path]) -> dict:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent?key={self.gemini_key}"
+        # API 키는 URL이 아닌 헤더로 전달 (오류 메시지·로그에 키가 남지 않도록)
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
         parts = [{"text": SYSTEM_PROMPT + "\n\n" + payload_text}]
         if chart_path and chart_path.exists() and self.cfg.get("sendMultiTimeframeChart", True):
             parts.append({"inline_data": {"mime_type": "image/png", "data": base64.b64encode(chart_path.read_bytes()).decode("ascii")}})
-        res = requests.post(url, json={"contents": [{"parts": parts}]}, timeout=self.cfg.get("timeoutSec", 30))
+        res = requests.post(url, headers={"x-goog-api-key": self.gemini_key}, json={"contents": [{"parts": parts}]}, timeout=self.cfg.get("timeoutSec", 30))
         res.raise_for_status()
         return self._extract_json(res.json()["candidates"][0]["content"]["parts"][0]["text"])
 
@@ -94,4 +95,10 @@ class ComprehensiveAIAgent:
                 return AIDecision("SKIP", conf, rscale, f"보류(신뢰도 {conf}%): {reason}")
             return AIDecision(dec, conf, rscale, reason)
         except Exception as e:
-            return AIDecision("SKIP", 0, 0.5, f"AI 호출 오류로 안전 보류: {e}")
+            return AIDecision("SKIP", 0, 0.5, f"AI 호출 오류로 안전 보류: {self._redact(str(e))}")
+
+    def _redact(self, text: str) -> str:
+        for k in (self.gemini_key, self.openai_key):
+            if k:
+                text = text.replace(k, "***")
+        return text

@@ -17,6 +17,20 @@ def _draw_candles(ax, df_sub: pd.DataFrame):
     return sub
 
 
+def _clip_line(line, off):
+    """차트 좌표로 옮기고 왼쪽 경계(x<0)는 잘라낸 선분 좌표를 반환"""
+    if not line:
+        return None
+    x1, y1, x2, y2 = line
+    x1, x2 = x1 + off, x2 + off
+    if x2 < 0:
+        return None
+    if x1 < 0 and x2 != x1:
+        y1 = y1 + (y2 - y1) * (0 - x1) / (x2 - x1)
+        x1 = 0
+    return [x1, x2], [y1, y2]
+
+
 def _overlay(ax, sub: pd.DataFrame, report, tl: dict, box_hi: float, box_lo: float, box_lbl: str):
     ax.plot(sub.index, sub["sma20"], color="#f59e0b", linewidth=1.0, label="SMA20")
     ax.plot(sub.index, sub["sma120"], color="#2563eb", linewidth=1.2, label="SMA120")
@@ -25,13 +39,12 @@ def _overlay(ax, sub: pd.DataFrame, report, tl: dict, box_hi: float, box_lo: flo
     ax.plot(sub.index, sub["bb2_upper"], color="#9333ea", linestyle=":", linewidth=1.0, label="BB(4,4 Open)")
     ax.plot(sub.index, sub["bb2_lower"], color="#9333ea", linestyle=":", linewidth=1.0)
     ax.axhspan(box_lo, box_hi, color="#38bdf8", alpha=0.10, label=box_lbl)
-    off = len(sub) - tl.get("lookback", len(sub))
-    if tl.get("res_line"):
-        x1, y1, x2, y2 = tl["res_line"]
-        ax.plot([max(0, x1 + off), max(0, x2 + off)], [y1, y2], color="#e11d48", linewidth=1.2, label="Res TL")
-    if tl.get("sup_line"):
-        x1, y1, x2, y2 = tl["sup_line"]
-        ax.plot([max(0, x1 + off), max(0, x2 + off)], [y1, y2], color="#059669", linewidth=1.2, label="Sup TL")
+    # 추세선 x: 0..lookback-1 = 신호 직전 봉, lookback = 신호 봉(차트 마지막 봉)
+    off = (len(sub) - 1) - tl.get("lookback", len(sub) - 1)
+    for key, color, lbl in (("res_line", "#e11d48", "Res TL"), ("sup_line", "#059669", "Sup TL")):
+        seg = _clip_line(tl.get(key), off)
+        if seg:
+            ax.plot(seg[0], seg[1], color=color, linewidth=1.2, label=lbl)
     ax.axhline(report.entry_price, color="#0f172a", linewidth=0.9)
     ax.axhline(report.stop_loss, color="#dc2626", linestyle="-.", linewidth=1.0)
     ax.axhline(report.tp1, color="#16a34a", linestyle="-.", linewidth=1.0)
