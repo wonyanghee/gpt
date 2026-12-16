@@ -3,3 +3,5 @@
 *.db
 charts/
 __pycache__/
+data/
+reports/

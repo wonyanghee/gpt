@@ -15,6 +15,30 @@ install_windows.bat
 .venv\Scripts\python live_ai_trader.py              :: .env의 EXECUTION_MODE로 실행 (권장: DEMO 1~2주)
 ```
 
+## vectorbt 백테스트
+
+```bat
+:: 1) 한텍 MT5에서 과거 시세 내보내기 (data\US100_M5.csv, _H1, _D1 — UTC, 스프레드 포함)
+.venv\Scripts\python export_mt5_history.py --symbols US100,XAUUSD --from 2026-01-01 --to 2026-12-15
+
+:: 2) 현재 설정 그대로 전체 기간
+.venv\Scripts\python backtest_vbt.py --symbol US100
+
+:: 3) 노션 원칙: 상반기에서 조합 선정 → 같은 조건으로 하반기 별도 계좌 검증
+.venv\Scripts\python backtest_vbt.py --symbol XAUUSD --split 2026-07-01 --sweep
+
+:: 오프라인 동작 확인(합성 데이터 — 수익 수치는 의미 없음) / 체결 규칙 테스트
+.venv\Scripts\python backtest_vbt.py --synthetic
+.venv\Scripts\python tests\test_backtest_sim.py
+```
+
+- **신호:** 실매매와 같은 `analyze_comprehensive`를 봉마다 호출합니다(미래 데이터 차단 검증 포함).
+- **체결:** 다음 봉 시가 진입, 2분할(TP1/TP2), Leg A 익절 후 Leg B 본절, 손절·익절이 같은 봉이면 손절 우선, 매도 청산은 Ask(+봉 스프레드), 종목당 1세트, 블랙아웃·스프레드 상한·평가금액 기준 일일 손실 잠금을 반영합니다.
+- **집계:** vectorbt `Portfolio.from_orders`로 손익·낙폭·샤프를 계산하고, 자체 시뮬레이션 손익과 일치하는지 매번 대조합니다. 롱·숏 성과를 따로 출력합니다.
+- **스윕(`--sweep`):** 최소 점수(60·65·70·75) × TP1 RR(1.0·1.5·2.0) × TP2 RR(2.5·3.5·5.0). 선정 구간 순손익 1위(동률이면 낙폭이 작은 쪽)를 골라 검증 구간에 그대로 적용하고, 검증 구간이 손실이거나 거래가 없으면 "채택 보류"로 표시합니다.
+- **결과:** `reports\{심볼}_{시각}\` 폴더에 `summary.json`, 거래 내역 CSV, 자산·낙폭 차트 PNG, 스윕 표 CSV가 저장됩니다.
+- **실매매와 다른 점:** AI 심사는 기본 미적용(`--ai mock`은 MOCK 규칙 적용), 랏 반올림·최소 랏·스탑 레벨 미반영, 손익은 "가격 1 × 수량 1 = 1달러"로 계산하므로 수익률·낙폭·PF·승률 같은 비율 지표 위주로 보세요.
+
 ## r1 개정 (2026-12-17 검토 반영)
 
 | 구분 | 수정 내용 |

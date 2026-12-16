@@ -88,10 +88,13 @@ def align_higher_timeframes(df_m5: pd.DataFrame, df_h1: pd.DataFrame, df_d1: pd.
     """신호 5분봉 마감 시각 기준으로 확정된 H1·D1과 당일(진행 중) D1 봉을 반환"""
     ts = df_m5.index[idx_m5]
     bar_close = ts + M5
-    h1_closed = df_h1[df_h1.index + H1 <= bar_close]
-    d1_closed = df_d1[df_d1.index + D1 <= bar_close]
-    d1_cur = df_d1[(df_d1.index <= ts) & (df_d1.index + D1 > bar_close)]
-    return h1_closed, d1_closed, (d1_cur.iloc[-1] if len(d1_cur) else None)
+    h1_closed = df_h1.iloc[: df_h1.index.searchsorted(bar_close - H1, side="right")]
+    n_d1 = df_d1.index.searchsorted(bar_close - D1, side="right")
+    d1_closed = df_d1.iloc[:n_d1]
+    d1_cur = None
+    if n_d1 < len(df_d1) and df_d1.index[n_d1] <= ts:
+        d1_cur = df_d1.iloc[n_d1]
+    return h1_closed, d1_closed, d1_cur
 
 
 def enrich_timeframe(df: pd.DataFrame, cfg: dict, wins: dict) -> pd.DataFrame:
@@ -183,9 +186,9 @@ def compute_multi_boxes(df_m5: pd.DataFrame, prev_day: pd.Series, idx_m5: int, s
     mic_hi, mic_lo = float(mic_s["High"].max()), float(mic_s["Low"].min())
 
     start_m = int(spec.get("boxStartHourNY", 9)) * 60 + int(spec.get("boxStartMinNY", 30))
-    idx_ny = (df_m5.index.tz_localize("UTC") if df_m5.index.tzinfo is None else df_m5.index).tz_convert(ny_tz)
-    sub_t = df_m5.iloc[:idx_m5]
-    idx_t = idx_ny[:idx_m5]
+    lo_i = max(0, idx_m5 - 300)  # 하루(288봉) 이내만 보면 충분
+    sub_t = df_m5.iloc[lo_i:idx_m5]
+    idx_t = (sub_t.index.tz_localize("UTC") if sub_t.index.tzinfo is None else sub_t.index).tz_convert(ny_tz)
     mins = idx_t.hour * 60 + idx_t.minute
     mask = (idx_t.date == cur_d) & (mins >= start_m) & (mins < start_m + 60)
     ob = sub_t[mask]
@@ -208,7 +211,24 @@ def _wait(symbol, price, msg, wins):
     return ComprehensiveReport(symbol, "WAIT", 0, "macro", price, price, price, price, 2001, msg, {}, wins, {}, {})
 
 
-def analyze_comprehensive(symbol: str, df_m5_raw: pd.DataFrame, df_h1_raw: pd.DataFrame, df_d1_raw: pd.DataFrame, scfg: dict, idx_m5: int) -> ComprehensiveReport:
+def decide_direction(l_sc: int, s_sc: int, guards: dict, min_sc: int | None = None) -> str:
+    """종합 점수 → 방향 (실매매·백테스트 공용)"""
+    m = int(guards["minComprehensiveScore"]) if min_sc is None else int(min_sc)
+    if l_sc >= m and l_sc > s_sc and guards["allowLong"]:
+        return "BUY"
+    if s_sc >= m and s_sc > l_sc and guards["allowShort"]:
+        return "SELL"
+    return "WAIT"
+
+
+def preenrich(df_m5: pd.DataFrame, df_h1: pd.DataFrame, scfg: dict) -> dict:
+    """백테스트용: 지표는 모두 과거 봉만 쓰는 rolling 계산이라 전체를 한 번에 계산해도 결과가 같음"""
+    wins = resolve_effective_windows(scfg)
+    ca = scfg["chartAnalysis"]
+    return {"m5": enrich_timeframe(df_m5, ca, wins), "h1": enrich_timeframe(df_h1, ca, wins)}
+
+
+def analyze_comprehensive(symbol: str, df_m5_raw: pd.DataFrame, df_h1_raw: pd.DataFrame, df_d1_raw: pd.DataFrame, scfg: dict, idx_m5: int, pre: dict | None = None) -> ComprehensiveReport:
     wins = resolve_effective_windows(scfg)
     ca, guards, mm, wc = scfg["chartAnalysis"], scfg["globalGuards"], scfg["moneyManagement"], scfg["windowControls"]
     spec = guards["symbolSpecs"].get(symbol, {})
@@ -218,8 +238,12 @@ def analyze_comprehensive(symbol: str, df_m5_raw: pd.DataFrame, df_h1_raw: pd.Da
     if idx_m5 + 1 < wins["minFetchM5"] or len(h1_raw) < wins["minFetchH1"] or len(d1_raw) < wins["minFetchD1"]:
         return _wait(symbol, p, f"최소 확보 봉 수 미달 (M5={idx_m5 + 1}, H1={len(h1_raw)}, D1={len(d1_raw)})", wins)
 
-    df_m5 = enrich_timeframe(df_m5_raw.iloc[: idx_m5 + 1], ca, wins)
-    df_h1 = enrich_timeframe(h1_raw, ca, wins)
+    if pre is not None:
+        df_m5 = pre["m5"]
+        df_h1 = pre["h1"].iloc[: len(h1_raw)]
+    else:
+        df_m5 = enrich_timeframe(df_m5_raw.iloc[: idx_m5 + 1], ca, wins)
+        df_h1 = enrich_timeframe(h1_raw, ca, wins)
 
     row, prev = df_m5.iloc[idx_m5], df_m5.iloc[idx_m5 - 1]
     price = float(row["Close"])
@@ -283,17 +307,15 @@ def analyze_comprehensive(symbol: str, df_m5_raw: pd.DataFrame, df_h1_raw: pd.Da
     elif bool(row["is_bear_pinbar"]) or bool(row["is_bear_engulf"]): s_sc += 16; s_rs.append("음봉 반전캔들")
     if dn_w > 0.40: s_sc -= 20; s_rs.append("긴 아래꼬리(가짜 이탈) 감점")
 
-    min_sc = int(guards["minComprehensiveScore"])
-    direction, sl, tp1, tp2, summary = "WAIT", price, price, price, "종합 점수 미달 - 관망"
-    if l_sc >= min_sc and l_sc > s_sc and guards["allowLong"]:
-        direction = "BUY"
+    direction = decide_direction(l_sc, s_sc, guards)
+    sl, tp1, tp2, summary = price, price, price, "종합 점수 미달 - 관망"
+    if direction == "BUY":
         # 전봉 손절 = 신호 완성봉 저점 (미사용 시 최근 11봉 스윙 저점)
         sl = float(row["Low"]) if mm["usePrevCandleStop"] else float(df_m5["Low"].iloc[max(0, idx_m5 - 10): idx_m5 + 1].min())
         risk = max(price - sl, price * 0.0005)
         tp1, tp2 = price + risk * mm["tp1RR"], price + risk * mm["tp2RR"]
         summary = " + ".join(l_rs)
-    elif s_sc >= min_sc and s_sc > l_sc and guards["allowShort"]:
-        direction = "SELL"
+    elif direction == "SELL":
         sl = float(row["High"]) if mm["usePrevCandleStop"] else float(df_m5["High"].iloc[max(0, idx_m5 - 10): idx_m5 + 1].max())
         risk = max(sl - price, price * 0.0005)
         tp1, tp2 = price - risk * mm["tp1RR"], price - risk * mm["tp2RR"]
