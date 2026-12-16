@@ -90,7 +90,8 @@
     "moveLegBToBreakEvenOnTp1": true,
     "breakEvenBufferPoints": 5,
     "maxOpenSetsPerSymbol": 1,
-    "skipIfMinLotExceedsRisk": true
+    "skipIfMinLotExceedsRisk": true,
+    "maxMarginUsePct": 50.0
   },
   "aiAgent": {
     "enabled": true,

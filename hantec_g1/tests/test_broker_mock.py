@@ -33,7 +33,14 @@ class FakeMT5:
         self.tick = NS(ask=20000.0, bid=19999.6, time=int(time.time()))
 
     def terminal_info(self): return NS()
-    def account_info(self): return NS(balance=self.balance, equity=self.balance, trade_mode=0)
+    margin_per_lot = 100.0
+    margin_free = None
+
+    def account_info(self):
+        mf = self.balance if self.margin_free is None else self.margin_free
+        return NS(balance=self.balance, equity=self.balance, margin_free=mf, trade_mode=0)
+
+    def order_calc_margin(self, otype, symbol, volume, price): return volume * self.margin_per_lot
     def symbol_info(self, s): return self.info
     def symbol_info_tick(self, s): return self.tick
     def positions_get(self, symbol=None): return self.positions
@@ -112,6 +119,15 @@ def test_breakeven_only_after_tp():
         msgs = make(f).check_and_move_breakeven("US100", 5)
         moved = any(q.get("action") == FakeMT5.TRADE_ACTION_SLTP for q in f.sent)
         assert moved == expect_move, (reason, msgs)
+
+
+def test_margin_check():
+    f = FakeMT5()
+    f.margin_free = 100.0  # 허용 50 (maxMarginUsePct 50%)
+    r = make(f).open_split_order("US100", "BUY", 20000.0, 19980.0, 1.5, 3.5, 1.0)
+    assert r["status"] == "skipped" and "증거금 부족" in r["reason"] and not f.sent, r
+    f2 = FakeMT5(); f2.margin_free = 1e9
+    assert make(f2).open_split_order("US100", "BUY", 20000.0, 19980.0, 1.5, 3.5, 1.0)["status"] == "ok"
 
 
 def test_open_set_count():

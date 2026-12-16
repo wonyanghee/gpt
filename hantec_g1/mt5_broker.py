@@ -13,6 +13,7 @@ r1 수정:
 - Leg B 본절 이동은 Leg A가 익절(TP)로 청산된 경우에만
 - MT5 서버 시간 → UTC 변환(자동 감지 또는 MT5_SERVER_UTC_OFFSET_HOURS)
 - 평가금액(equity) 조회, 미연결 시 가짜 잔고 대신 None 반환
+- 주문 전 증거금 확인(order_calc_margin): 필요 증거금 > 여유 증거금 × maxMarginUsePct%면 진입 건너뜀
 """
 import math
 import os
@@ -219,6 +220,17 @@ class HantecMT5Broker:
             if self.scfg["moneyManagement"].get("skipIfMinLotExceedsRisk", True):
                 return skip(msg + " — 진입 건너뜀")
             leg_lot = vmin
+
+        # 증거금 확인: A+B 필요 증거금이 여유 증거금 × maxMarginUsePct% 이내여야 진입
+        otype = mt5.ORDER_TYPE_BUY if side == "BUY" else mt5.ORDER_TYPE_SELL
+        need = mt5.order_calc_margin(otype, symbol, round(leg_lot * 2, 6), price)
+        acc = mt5.account_info()
+        if need is None or acc is None:
+            return skip(f"필요 증거금 계산 실패 ({mt5.last_error()}) — 진입 건너뜀")
+        cap_pct = float(self.scfg["moneyManagement"].get("maxMarginUsePct", 50.0))
+        allow = float(acc.margin_free) * cap_pct / 100.0
+        if need > allow:
+            return skip(f"증거금 부족: 필요 {need:,.2f} > 허용 {allow:,.2f} (여유 증거금 {acc.margin_free:,.2f}의 {cap_pct:g}%) — 진입 건너뜀")
 
         magic = MAGIC_BASE * MAGIC_MULT + int(time.time()) % MAGIC_MULT
         filling = self._detect_filling_mode(info)
