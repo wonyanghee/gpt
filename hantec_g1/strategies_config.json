@@ -1,0 +1,98 @@
+{
+  "projectName": "한텍 선물 자동매매",
+  "version": "G1",
+  "broker": "Hantec Markets MT5",
+  "description": "한텍 US100(나스닥100)·XAUUSD(금) 전용 | 5대 종합 차트 분석 + 유동 구간 제어 + 최소 하한 강제 + 2분할 본절 스탑 + 롤오버 차단 + AI 직접 주문",
+  "globalGuards": {
+    "closedCandleOnly": true,
+    "allowLong": true,
+    "allowShort": true,
+    "timezone": "America/New_York",
+    "dailyMaxLossPct": 3.0,
+    "minComprehensiveScore": 65,
+    "rolloverBlackoutKST": {
+      "enabled": true,
+      "startHour": 5,
+      "startMin": 55,
+      "endHour": 7,
+      "endMin": 10
+    },
+    "customEventBlackoutsKST": [],
+    "symbolSpecs": {
+      "US100": {
+        "maxSpreadPoints": 100,
+        "slBufferTicks": 8,
+        "boxStartHourNY": 9,
+        "boxStartMinNY": 30
+      },
+      "XAUUSD": {
+        "maxSpreadPoints": 80,
+        "slBufferTicks": 10,
+        "boxStartHourNY": 8,
+        "boxStartMinNY": 20
+      }
+    }
+  },
+  "windowControls": {
+    "analysisZoomMode": "auto",
+    "autoMicroVolatilityThreshold": 1.35,
+    "fetchBars": {
+      "M5": 500,
+      "H1": 240,
+      "D1": 90
+    },
+    "targetBars": {
+      "candleCompareBars": 20,
+      "bbLookbackBars": 120,
+      "macroTrendlineBars": 120,
+      "microTrendlineBars": 30,
+      "macroBoxBars": 120,
+      "microBoxBars": 24,
+      "chartMacroViewBars": 120,
+      "chartMicroViewBars": 35
+    },
+    "hardMinimumFloors": {
+      "minFetchM5": 250,
+      "minFetchH1": 60,
+      "minFetchD1": 20,
+      "candleCompareBars": 10,
+      "bbLookbackBars": 60,
+      "macroTrendlineBars": 60,
+      "microTrendlineBars": 15,
+      "macroBoxBars": 60,
+      "microBoxBars": 12,
+      "chartMacroViewBars": 60,
+      "chartMicroViewBars": 20
+    }
+  },
+  "chartAnalysis": {
+    "bb1Period": 20,
+    "bb1Std": 2.0,
+    "bb2Period": 4,
+    "bb2Std": 4.0,
+    "smaShort": 20,
+    "smaLong": 120,
+    "macroPivotWindow": 6,
+    "microPivotWindow": 3,
+    "minBreakoutBodyRatio": 0.5,
+    "maxBreakoutWickRatio": 0.25,
+    "minStrongCandleSizeMult": 1.2
+  },
+  "moneyManagement": {
+    "sourceRef": "김직선 해외선물 2강 (BxloqDPgV9w)",
+    "splitOrderMode": true,
+    "maxRiskPctPerTrade": 1.0,
+    "tp1RR": 1.5,
+    "tp2RR": 3.5,
+    "usePrevCandleStop": true,
+    "moveLegBToBreakEvenOnTp1": true,
+    "breakEvenBufferPoints": 5
+  },
+  "aiAgent": {
+    "enabled": true,
+    "sendMultiTimeframeChart": true,
+    "minConfidence": 72,
+    "maxRiskScale": 1.0,
+    "timeoutSec": 30
+  }
+}
