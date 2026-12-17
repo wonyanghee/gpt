@@ -266,6 +266,27 @@ def analyze_comprehensive(symbol: str, df_m5_raw: pd.DataFrame, df_h1_raw: pd.Da
     dbb_up = bool(price > row["bb1_upper"] and price > row["bb2_upper"] and prev["Close"] <= prev["bb1_upper"])
     dbb_dn = bool(price < row["bb1_lower"] and price < row["bb2_lower"] and prev["Close"] >= prev["bb1_lower"])
 
+    # 밴드 반전형(강의 A 05:34·2강 1:50 해석): 두 하단 접촉 + 긴 아래꼬리 → 매수 / 두 상단 접촉 + 긴 윗꼬리 → 매도
+    # 또는 직전 봉이 두 밴드를 이탈·접촉하고 현재 봉이 반대색으로 밴드 안에서 마감(다음 봉 확인)
+    # 꼬리 기준(reversalMinWickRatio)은 강의에 수치가 없어 G1의 긴 꼬리 기준 0.40을 기본값으로 둠
+    rev_w = float(ca.get("reversalMinWickRatio", 0.40))
+    touch_lo = lambda r: bool(r["Low"] <= r["bb1_lower"] and r["Low"] <= r["bb2_lower"])
+    touch_hi = lambda r: bool(r["High"] >= r["bb1_upper"] and r["High"] >= r["bb2_upper"])
+    rev_up = bool(price > row["bb1_lower"] and (
+        (touch_lo(row) and float(row["lower_wick_ratio"]) >= rev_w) or (touch_lo(prev) and bool(row["is_bull"]))))
+    rev_dn = bool(price < row["bb1_upper"] and (
+        (touch_hi(row) and float(row["upper_wick_ratio"]) >= rev_w) or (touch_hi(prev) and bool(row["is_bear"]))))
+    band_mode = str(ca.get("bandSignalMode", "breakout")).lower()
+    if band_mode == "reversal":
+        band_up, band_dn = rev_up, rev_dn
+    elif band_mode == "both":
+        band_up, band_dn = dbb_up or rev_up, dbb_dn or rev_dn
+    else:
+        band_up, band_dn = dbb_up, dbb_dn
+    band_lbl_up = "더블비 상방 돌파" if dbb_up and band_mode != "reversal" else "두 하단 반전"
+    band_lbl_dn = "더블비 하방 이탈" if dbb_dn and band_mode != "reversal" else "두 상단 반전"
+    tfw = {"D1": 12, "H1": 13, **spec.get("tfWeights", {})}
+
     # S1: 5분 120이평 눌림 반등
     s1_up = bool(price > row["sma120"] and prev["Close"] > prev["sma120"] and row["Low"] <= row["sma120"] * 1.0015 and row["is_bull"])
     s1_dn = bool(price < row["sma120"] and prev["Close"] < prev["sma120"] and row["High"] >= row["sma120"] * 0.9985 and row["is_bear"])
@@ -288,13 +309,13 @@ def analyze_comprehensive(symbol: str, df_m5_raw: pd.DataFrame, df_h1_raw: pd.Da
     body_r, up_w, dn_w = float(row["body_ratio"]), float(row["upper_wick_ratio"]), float(row["lower_wick_ratio"])
     l_sc, s_sc, l_rs, s_rs = 0, 0, [], []
 
-    if d1_bull: l_sc += 12; l_rs.append("D1 양봉·시가위")
-    if h1_bull: l_sc += 13; l_rs.append("H1 상승")
-    if d1_bear: s_sc += 12; s_rs.append("D1 음봉·시가아래")
-    if h1_bear: s_sc += 13; s_rs.append("H1 하락")
-    if dbb_up: l_sc += 25; l_rs.append("더블비 상방 돌파")
+    if d1_bull and tfw["D1"]: l_sc += tfw["D1"]; l_rs.append("D1 양봉·시가위")
+    if h1_bull and tfw["H1"]: l_sc += tfw["H1"]; l_rs.append("H1 상승")
+    if d1_bear and tfw["D1"]: s_sc += tfw["D1"]; s_rs.append("D1 음봉·시가아래")
+    if h1_bear and tfw["H1"]: s_sc += tfw["H1"]; s_rs.append("H1 하락")
+    if band_up: l_sc += 25; l_rs.append(band_lbl_up)
     elif s1_up: l_sc += 15; l_rs.append("S1 120이평 눌림 반등")
-    if dbb_dn: s_sc += 25; s_rs.append("더블비 하방 이탈")
+    if band_dn: s_sc += 25; s_rs.append(band_lbl_dn)
     elif s1_dn: s_sc += 15; s_rs.append("S1 120이평 저항 반락")
     if tl_up: l_sc += 15; l_rs.append(f"{active_zoom.upper()} 추세선 돌파/지지")
     if tl_dn: s_sc += 15; s_rs.append(f"{active_zoom.upper()} 추세선 이탈/저항")
@@ -323,8 +344,8 @@ def analyze_comprehensive(symbol: str, df_m5_raw: pd.DataFrame, df_h1_raw: pd.Da
 
     details = {
         "version": "G1", "signal_bar_utc": str(df_m5.index[idx_m5]), "active_zoom_mode": active_zoom, "effective_windows": wins,
-        "timeframe_alignment": {"D1_bull": d1_bull, "D1_bear": d1_bear, "H1_bull": h1_bull, "H1_bear": h1_bear},
-        "bollinger": {"double_bb_up": dbb_up, "double_bb_down": dbb_dn, "squeeze": bool(row["bb2_squeeze"]), "vol_ratio": round(vol_r, 2)},
+        "timeframe_alignment": {"weights": tfw, "D1_bull": d1_bull, "D1_bear": d1_bear, "H1_bull": h1_bull, "H1_bear": h1_bear},
+        "bollinger": {"mode": band_mode, "double_bb_up": dbb_up, "double_bb_down": dbb_dn, "reversal_up": rev_up, "reversal_down": rev_dn, "squeeze": bool(row["bb2_squeeze"]), "vol_ratio": round(vol_r, 2)},
         "s1_sma120_pullback": {"long": s1_up, "short": s1_dn},
         "trendlines": {"macro_res": tl_mac["res_now"], "macro_sup": tl_mac["sup_now"], "micro_res": tl_mic["res_now"], "micro_sup": tl_mic["sup_now"]},
         "boxes": boxes,

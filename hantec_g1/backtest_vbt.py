@@ -22,7 +22,9 @@ G1 규칙 반영
   python backtest_vbt.py --synthetic                                   # 오프라인 동작 확인
   python backtest_vbt.py --symbol US100 --data-dir data                # MT5에서 내보낸 CSV로 실행
   python backtest_vbt.py --symbol XAUUSD --split 2026-07-01 --sweep    # 상반기 선정 → 하반기 검증
+  python backtest_vbt.py --symbol US100 --split 2026-07-01 --compare   # 밴드 돌파형/반전형·시간봉 비중 변형 비교
 """
+import copy
 import argparse
 import itertools
 import json
@@ -337,6 +339,66 @@ def clean(rep):
     return {k: v for k, v in rep.items() if not k.startswith("_")}
 
 
+# ---------------------------------------------------------------- 변형 비교
+def compare_variants(symbol: str, scfg: dict) -> list[tuple[str, dict]]:
+    """강의 2강 검토에서 나온 두 가지 미확정 해석을 설정 변형으로 만든다 (기본값 = 현재 실매매 설정)"""
+    spec = scfg["globalGuards"]["symbolSpecs"].get(symbol, {})
+    base_w = {"D1": 12, "H1": 13, **spec.get("tfWeights", {})}
+    weights = [("tf-D1H1", base_w)]
+    if symbol == "US100":  # 2:00:24 "나스닥은 60분봉만" — 일봉 점수를 H1로 이전(총 25점 유지)
+        weights.append(("tf-H1only", {"D1": 0, "H1": base_w["D1"] + base_w["H1"]}))
+    out = []
+    for mode in ("breakout", "reversal", "both"):
+        for wname, w in weights:
+            c = copy.deepcopy(scfg)
+            c["chartAnalysis"]["bandSignalMode"] = mode
+            c["globalGuards"]["symbolSpecs"].setdefault(symbol, {})["tfWeights"] = dict(w)
+            out.append((f"band-{mode}_{wname}", c))
+    return out
+
+
+def run_compare(a, scfg, m5, h1, d1):
+    mm, g = scfg["moneyManagement"], scfg["globalGuards"]
+    p = Params(int(g["minComprehensiveScore"]), mm["tp1RR"], mm["tp2RR"], mm["maxRiskPctPerTrade"], a.ai)
+    split = pd.Timestamp(a.split, tz="UTC") if a.split else None
+    run_dir = Path(a.out) / f"{a.symbol}_compare_{pd.Timestamp.now().strftime('%Y%m%d_%H%M%S')}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    rows, detail = [], {}
+    cur_mode = scfg["chartAnalysis"].get("bandSignalMode", "breakout")
+    for name, c in compare_variants(a.symbol, scfg):
+        t0 = time.time()
+        sig = compute_signals(a.symbol, m5, h1, d1, c, log_every=0)
+        periods = [("in_sample", None, split), ("out_of_sample", split, None)] if split else [("full", None, None)]
+        detail[name] = {}
+        for tag, st, en in periods:
+            legs, eq, skips = simulate(m5, sig, c, a.symbol, p, a.capital, st, en)
+            r = vbt_report(m5, legs, eq, a.capital)
+            detail[name][tag] = clean(r) | {"skips": skips}
+            rows.append({"variant": name, "period": tag, "net_pnl": r["net_pnl"], "return_pct": r["total_return_pct"],
+                         "max_dd_pct": r["max_drawdown_pct"], "sets": r["all"]["sets"],
+                         "win_rate_pct": r["all"].get("win_rate_pct"), "pf": r["all"].get("profit_factor"),
+                         "avg_R": r["all"].get("avg_R"), "long_pnl": r["long"].get("net_pnl"),
+                         "short_pnl": r["short"].get("net_pnl"), "vbt_match": r["vectorbt_check"]["match"]})
+        print(f"  {name}: {time.time() - t0:.0f}초")
+    df = pd.DataFrame(rows)
+    df.to_csv(run_dir / "compare.csv", index=False, encoding="utf-8-sig")
+    sel_tag = "in_sample" if split else "full"
+    sel = df[df.period == sel_tag].sort_values(["net_pnl", "max_dd_pct"], ascending=[False, False])
+    best = sel.iloc[0].variant
+    verdict = None
+    if split:
+        oos = df[(df.variant == best) & (df.period == "out_of_sample")].iloc[0]
+        verdict = "채택 보류(검증 구간 거래 없음)" if oos.sets == 0 else ("채택 보류(검증 구간 손실)" if oos.net_pnl <= 0 else "검증 구간 통과")
+    summary = {"symbol": a.symbol, "params": p.label(), "current_live_band_mode": cur_mode,
+               "selected_on": sel_tag, "selected_variant": best, "verdict": verdict, "variants": detail}
+    (run_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    with pd.option_context("display.width", 200, "display.max_columns", 20):
+        print(df.drop(columns=["vbt_match"]).to_string(index=False))
+    print(f"[선정({sel_tag} 순손익 1위)] {best}" + (f" → {verdict}" if verdict else ""))
+    print(f"[vectorbt 대조] {'전부 일치' if df.vbt_match.all() else '불일치 있음'}")
+    print(f"[저장] {run_dir}  ※ 실매매 설정은 자동 변경하지 않습니다.")
+
+
 # ---------------------------------------------------------------- 실행
 def main():
     ap = argparse.ArgumentParser(description="한텍 G1 vectorbt 백테스트")
@@ -346,6 +408,8 @@ def main():
     ap.add_argument("--start"); ap.add_argument("--end")
     ap.add_argument("--split", help="YYYY-MM-DD: 이전=선정 구간, 이후=검증 구간 (각각 별도 계좌)")
     ap.add_argument("--sweep", action="store_true", help="점수·RR 조합 스윕 (--split과 함께 쓰면 선정→검증)")
+    ap.add_argument("--compare", action="store_true",
+                    help="밴드 돌파형·반전형·둘 다 × 시간봉 비중(US100은 H1 전용 추가) 변형을 같은 기간·같은 파라미터로 비교")
     ap.add_argument("--ai", choices=["none", "mock"], default="none")
     ap.add_argument("--capital", type=float, default=10000.0)
     ap.add_argument("--out", default="reports")
@@ -360,6 +424,10 @@ def main():
     if a.end:
         m5 = m5[m5.index < pd.Timestamp(a.end, tz="UTC")]
     print(f"[G1 백테스트] {a.symbol} M5 {len(m5):,}봉 ({m5.index[0]} ~ {m5.index[-1]}) | AI={a.ai}")
+
+    if a.compare:
+        run_compare(a, scfg, m5, h1, d1)
+        return
 
     t0 = time.time()
     sig = compute_signals(a.symbol, m5, h1, d1, scfg)

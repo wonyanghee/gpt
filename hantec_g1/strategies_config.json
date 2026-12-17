@@ -25,13 +25,21 @@
         "maxSpreadPoints": 100,
         "slBufferTicks": 8,
         "boxStartHourNY": 9,
-        "boxStartMinNY": 30
+        "boxStartMinNY": 30,
+        "tfWeights": {
+          "D1": 12,
+          "H1": 13
+        }
       },
       "XAUUSD": {
         "maxSpreadPoints": 80,
         "slBufferTicks": 10,
         "boxStartHourNY": 8,
-        "boxStartMinNY": 20
+        "boxStartMinNY": 20,
+        "tfWeights": {
+          "D1": 12,
+          "H1": 13
+        }
       }
     }
   },
@@ -78,10 +86,13 @@
     "microPivotWindow": 3,
     "minBreakoutBodyRatio": 0.5,
     "maxBreakoutWickRatio": 0.25,
-    "minStrongCandleSizeMult": 1.2
+    "minStrongCandleSizeMult": 1.2,
+    "bandSignalMode": "breakout",
+    "reversalMinWickRatio": 0.4
   },
   "moneyManagement": {
     "sourceRef": "김직선 해외선물 2강 (BxloqDPgV9w)",
+    "sourceNote": "2강 근거: 2분할·일부 익절 후 잔량 본전·5분봉 전봉 손절. 거래당 1%는 소액 계좌 강의(B) 근거. tp1RR/tp2RR·일일 3%는 강의 수치가 아닌 G1 자체 설정값(백테스트 스윕으로 검증).",
     "splitOrderMode": true,
     "maxRiskPctPerTrade": 1.0,
     "tp1RR": 1.5,

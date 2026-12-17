@@ -98,6 +98,38 @@ def test_preenrich_matches_live_path():
         assert (a.direction, a.score, a.stop_loss, a.details["scores"]) == (b.direction, b.score, b.stop_loss, b.details["scores"])
 
 
+def test_band_modes_and_tf_weights():
+    import copy
+    from live_ai_trader import _make_demo_mtf
+    m5, h1, d1 = _make_demo_mtf(days=30)
+    idxs = range(25 * 288, 25 * 288 + 1400)
+    seen = {"breakout": 0, "reversal": 0}
+    for mode in ("breakout", "reversal", "both"):
+        c = copy.deepcopy(CFG); c["chartAnalysis"]["bandSignalMode"] = mode
+        pre = preenrich(m5, h1, c)
+        for i in idxs:
+            r = analyze_comprehensive("US100", m5, h1, d1, c, i, pre=pre)
+            b = r.details["bollinger"]
+            if mode == "breakout":
+                assert "두 하단 반전" not in r.summary_text and "두 상단 반전" not in r.summary_text
+                seen["breakout"] += b["double_bb_up"] or b["double_bb_down"]
+            if mode == "reversal":
+                assert "더블비" not in r.summary_text
+                seen["reversal"] += b["reversal_up"] or b["reversal_down"]
+        # 사전 계산 경로 = 실매매 경로
+        i = 25 * 288 + 777
+        a1 = analyze_comprehensive("US100", m5.iloc[: i + 1], h1, d1, c, i)
+        a2 = analyze_comprehensive("US100", m5, h1, d1, c, i, pre=pre)
+        assert a1.details["scores"] == a2.details["scores"]
+    assert seen["breakout"] > 0 and seen["reversal"] > 0, seen
+    # H1 전용 비중: 일봉 점수 0
+    c = copy.deepcopy(CFG); c["globalGuards"]["symbolSpecs"]["US100"]["tfWeights"] = {"D1": 0, "H1": 25}
+    pre = preenrich(m5, h1, c)
+    for i in idxs:
+        r = analyze_comprehensive("US100", m5, h1, d1, c, i, pre=pre)
+        assert "D1 " not in r.summary_text
+
+
 def test_vectorbt_matches_sim():
     from live_ai_trader import _make_demo_mtf
     m5, h1, d1 = _make_demo_mtf(days=28)
