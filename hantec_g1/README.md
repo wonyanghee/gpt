@@ -12,8 +12,21 @@
 install_windows.bat
 .venv\Scripts\python live_ai_trader.py --demo-run   :: 오프라인 검증 (항상 DRY_RUN, 주문 미발송)
 .venv\Scripts\python tests\test_broker_mock.py      :: 주문·본절 로직 검증 (MT5 불필요)
-.venv\Scripts\python live_ai_trader.py              :: .env의 EXECUTION_MODE로 실행 (권장: DEMO 1~2주)
+.venv\Scripts\python tests\test_runner.py           :: 운영 안정화 검증 (MT5 불필요)
+start_g1.bat                                         :: 실운영 실행 (비정상 종료 시 30초 후 자동 재시작)
 ```
+
+## 운영 안정화
+
+| 기능 | 동작 |
+|---|---|
+| 시작 점검 | 보유 중인 G1 세트(Leg A/B)와 G1이 아닌 포지션을 로그·텔레그램으로 보고. G1이 아닌 포지션은 건드리지 않음 |
+| 상태 저장 | 거래일·일 시작 평가금액·일일 손실 잠금·종목별 마지막 처리 봉을 `hantec_g1_trades.db`에 저장 → 재시작해도 잠금 유지, 같은 봉 중복 진입 없음 |
+| 장 마감·주말 | 심볼 거래 모드와 틱 정지 시간(`operations.marketIdleSec`, 기본 10분)으로 판단해 해당 종목은 대기 |
+| 로그 | `logs\hantec_g1.log` (자정마다 교체, 30일 보관), 1시간마다 가동 상태 기록, 재시작 이력은 `logs\restart.log` |
+| 오류 격리 | 한 종목 오류가 다른 종목을 멈추지 않음. 오류 알림은 10분에 1회, 연속 20회(`maxConsecutiveErrors`)면 재시작 |
+| 중복 실행 방지 | `hantec_g1.lock` 잠금. 같은 폴더에서 두 번째 실행은 즉시 종료 |
+| 자동 재시작 | `start_g1.bat`: 종료 코드 0(Ctrl+C)=종료, 3(설정 오류·실계좌 안전 차단·중복 실행)=재시작 안 함, 그 외=30초 후 재시작 |
 
 ## vectorbt 백테스트
 

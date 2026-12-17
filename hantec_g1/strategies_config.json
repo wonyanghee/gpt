@@ -110,5 +110,10 @@
     "minConfidence": 72,
     "maxRiskScale": 1.0,
     "timeoutSec": 30
+  },
+  "operations": {
+    "marketIdleSec": 600,
+    "maxConsecutiveErrors": 20,
+    "heartbeatMin": 60
   }
 }

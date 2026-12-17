@@ -5,3 +5,5 @@ charts/
 __pycache__/
 data/
 reports/
+hantec_g1.lock
+logs/

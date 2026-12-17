@@ -12,5 +12,5 @@ echo.
 echo [G1 설치 완료]
 echo 1. .env 파일에 GEMINI_API_KEY 및 한텍 MT5 경로를 확인하세요.
 echo 2. 검증 테스트: .venv\Scripts\python live_ai_trader.py --demo-run
-echo 3. 한텍 데모 실행: .venv\Scripts\python live_ai_trader.py
+echo 3. 한텍 데모 실행: start_g1.bat (자동 재시작 포함)
 pause

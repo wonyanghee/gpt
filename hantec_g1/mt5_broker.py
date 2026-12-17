@@ -13,6 +13,7 @@ r1 수정:
 - Leg B 본절 이동은 Leg A가 익절(TP)로 청산된 경우에만
 - MT5 서버 시간 → UTC 변환(자동 감지 또는 MT5_SERVER_UTC_OFFSET_HOURS)
 - 평가금액(equity) 조회, 미연결 시 가짜 잔고 대신 None 반환
+- 장 상태 점검(market_state: 거래 모드 + 틱 정지 시간), 시작 시 포지션 점검(position_summary)
 - 주문 전 증거금 확인(order_calc_margin): 필요 증거금 > 여유 증거금 × maxMarginUsePct%면 진입 건너뜀
 """
 import math
@@ -45,6 +46,7 @@ class HantecMT5Broker:
         self.fixed_offset_sec = int(float(env_off) * 3600) if env_off else None
         self.server_offset_sec = self.fixed_offset_sec
         self._be_done: set[int] = set()
+        self._tick_seen: dict[str, tuple[int, float]] = {}  # 종목 → (마지막 틱 시각(서버), 그 틱이 바뀐 로컬 시각)
 
     # ------------------------------------------------------------------ 연결
     def connect(self) -> bool:
@@ -100,6 +102,46 @@ class HantecMT5Broker:
         if not self.ensure_connected():
             return 0
         return len({p.magic for p in self._g1_positions(symbol)})
+
+    # ------------------------------------------------------------------ 장 상태·포지션 점검
+    def market_state(self, symbol: str, max_tick_age_sec: int = 600) -> tuple[bool, str]:
+        """거래 가능 여부. 심볼 거래 모드 + 틱 정지 시간(로컬 시계 기준, 서버 시간대와 무관)으로 판단"""
+        if not self.ensure_connected():
+            return False, "MT5 미연결"
+        info = mt5.symbol_info(symbol)
+        if not info:
+            return False, "심볼 정보 없음"
+        if info.trade_mode != getattr(mt5, "SYMBOL_TRADE_MODE_FULL", 4):
+            return False, f"심볼 거래 제한(trade_mode={info.trade_mode})"
+        tick = mt5.symbol_info_tick(symbol)
+        if not tick or not tick.time:
+            return False, "시세 없음"
+        now = time.time()
+        last = self._tick_seen.get(symbol)
+        if last is None:  # 시작 직후: 틱이 실제로 움직이는 것을 한 번 본 뒤에 열림으로 판단
+            self._tick_seen[symbol] = (tick.time, now)
+            return False, "시세 움직임 확인 중"
+        if tick.time != last[0]:
+            self._tick_seen[symbol] = (tick.time, now)
+            return True, ""
+        idle = now - last[1]
+        if idle > max_tick_age_sec:
+            return False, f"시세 정지 {idle / 60:.0f}분 (장 마감·주말·휴장)"
+        return True, ""
+
+    def position_summary(self, symbol: str) -> dict:
+        """G1 세트(매직별 Leg)와 G1이 아닌 포지션 수"""
+        if not self.ensure_connected():
+            return {"sets": {}, "others": 0}
+        sets: dict[int, list[str]] = {}
+        others = 0
+        for p in (mt5.positions_get(symbol=symbol) or []):
+            if is_g1_magic(p.magic):
+                leg = "A" if "HANTEC_G1_A" in (p.comment or "") else ("B" if "HANTEC_G1_B" in (p.comment or "") else "?")
+                sets.setdefault(p.magic, []).append(f"{leg}:{'BUY' if p.type == mt5.POSITION_TYPE_BUY else 'SELL'} {p.volume}@{p.price_open} SL={p.sl}")
+            else:
+                others += 1
+        return {"sets": sets, "others": others}
 
     # ------------------------------------------------------------------ 시세
     def _update_server_offset(self, symbol: str):
