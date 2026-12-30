@@ -3,6 +3,7 @@
 체결 가정
 - 봉 데이터는 Bid 가격 기준. 매수 진입/매도 청산은 Ask(= Bid + spread)로 체결.
 - 신호는 봉 종가에서 판단하고 '다음 봉 시가'에 체결.
+- ATR 이 유효하지 않거나(NaN, 무한대, 0 이하) 손절가가 유효하지 않으면 진입하지 않는다 (라이브와 동일).
 - 비상 손절(ATR x sl_atr_mult)은 봉 내부 고가/저가로 체크하고, 시가 갭이면 시가로 체결.
 - 같은 봉에서 청산 후 반대 방향 진입 허용 (라이브와 동일).
 - 매매 시간대(sessions)는 session_timezone 이 server 일 때만 반영한다
@@ -20,6 +21,7 @@ import numpy as np
 import pandas as pd
 
 from .config import SymbolConfig
+from .engine import stop_price, valid_atr
 from .indicators import resample_ohlc, tf_minutes
 from .sessions import minute_in_session
 from .sizing import risk_based_volume
@@ -144,10 +146,10 @@ def run_backtest(
                 )
             else:
                 volume = sc.lot
-            if volume > 0:
-                pos = Trade(name, d, t[i], price, sl, volume)
-            else:
+            if volume <= 0:
                 skipped_min_volume += 1
+            elif stop_price(price, d, a, sl_atr_mult) is not None:
+                pos = Trade(name, d, t[i], price, sl, volume)
         pending_exit = False
         pending_entry = None
 
@@ -171,7 +173,7 @@ def run_backtest(
         if (pos is None or pending_exit) and session_ok[i]:
             for n in order:
                 d = int(entry[n][i])
-                if d != 0 and not np.isnan(atr_[n][i]):
+                if d != 0 and valid_atr(atr_[n][i]):
                     pending_entry = (d, n, float(atr_[n][i]))
                     break
 

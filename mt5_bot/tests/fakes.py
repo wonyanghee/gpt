@@ -6,7 +6,7 @@ from datetime import date, datetime
 import numpy as np
 import pandas as pd
 
-from bot.broker import Broker, OrderResult, Position, Tick
+from bot.broker import Broker, BrokerError, OrderResult, Position, Tick
 from bot.strategies import Strategy
 
 
@@ -54,6 +54,7 @@ class FakeBroker(Broker):
         self.next_ticket = 100
         self.orders: list[tuple] = []
         self.fail_open = False
+        self.fail_close: dict[int, object] = {}  # 티켓 → "reject" | "raise" | 일부만 체결할 수량
         self.vol_limits = (0.01, 0.01, 100.0)
 
     def set_symbol(self, symbol, bars=None, bid=100.0, ask=100.2):
@@ -96,6 +97,14 @@ class FakeBroker(Broker):
 
     def close_position(self, position, magic, comment):
         self.orders.append(("close", position.symbol, position.ticket, comment))
+        fail = self.fail_close.get(position.ticket)
+        if fail == "reject":
+            return OrderResult(False, message="rejected")
+        if fail == "raise":
+            raise BrokerError("close error")
+        if fail:
+            position.volume -= fail
+            return OrderResult(True, ticket=position.ticket, price=self.ticks[position.symbol].bid, volume=fail)
         self.open_positions = [p for p in self.open_positions if p.ticket != position.ticket]
         tick = self.ticks[position.symbol]
         return OrderResult(True, ticket=position.ticket, price=tick.bid if position.direction > 0 else tick.ask)

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import logging
+import math
+from dataclasses import replace
 from datetime import date, datetime
 
 import pandas as pd
@@ -21,6 +23,21 @@ DIR_NAME = {1: "매수", -1: "매도"}
 
 def fmt_price(x: float) -> str:
     return f"{x:.5f}".rstrip("0").rstrip(".")
+
+
+def valid_atr(value: float) -> bool:
+    """비상 손절 계산에 쓸 수 있는 ATR 인가 (NaN, 무한대, 0 이하는 불가)."""
+    return math.isfinite(value) and value > 0
+
+
+def stop_price(price: float, direction: int, atr_value: float, mult: float) -> float | None:
+    """비상 손절가. 유효한 손절가(양수이고 매수는 진입가 아래, 매도는 위)가 안 나오면 None."""
+    if not valid_atr(atr_value):
+        return None
+    sl = price - direction * atr_value * mult
+    if not math.isfinite(sl) or sl <= 0 or (price - sl) * direction <= 0:
+        return None
+    return sl
 
 
 class RiskManager:
@@ -63,10 +80,15 @@ class Engine:
         self.last_bar: dict[str, pd.Timestamp] = {}
         self.known_positions: dict[int, Position] = {}
         self.active_symbols: dict[str, str] = {}
+        # 반대 신호 청산이 끝나지 않은 포지션: 티켓 → (포지션, 전략, 종목 key). 성공할 때까지 사이클마다 재시도.
+        # 포지션 조회에 안 보여도 지우지 않는다(조회 실패도 빈 목록으로 온다). 조회에 있는 티켓만 청산하므로 안전하다.
+        self.pending_exits: dict[int, tuple[Position, str, str]] = {}
+        self._close_tried: set[int] = set()  # 이번 사이클에 청산을 시도한 티켓 (한 사이클에 한 번만)
 
     # ------------------------------------------------------------------
     def run_once(self) -> None:
         magic = self.cfg.magic
+        self._close_tried.clear()
 
         # 1) 드라이런 비상손절 처리 / 실서버에서 사라진 포지션 감지
         for ev in self.broker.check_stops():
@@ -79,6 +101,13 @@ class Engine:
                 self.known_positions.pop(ticket)
         self.known_positions.update(current)
 
+        # 끝나지 않은 반대 신호 청산 재시도. 시세·손익 조회 실패에 막히지 않게 먼저 한다
+        for p in current.values():
+            if p.ticket in self.pending_exits:
+                old, name, key = self.pending_exits[p.ticket]
+                if (p.symbol, p.direction) == (old.symbol, old.direction):
+                    self._close(p, name, "반대 신호", key=key)
+
         # 2) 일일 손실 한도
         ref_symbol = self._ref_symbol()
         halted, newly, pnl, start_bal = self.risk.is_halted(self.broker, ref_symbol)
@@ -87,14 +116,15 @@ class Engine:
                 f"일일 최대손실 도달: 오늘 손익 {pnl:,.2f} / 시작잔고 {start_bal:,.2f} "
                 f"({self.cfg.risk.daily_max_loss_pct}%). 오늘 신규 진입 중단"
             )
-            if self.cfg.risk.close_all_on_daily_limit:
-                for p in self.broker.positions(magic):
-                    self._close(p, p.comment, "일일손실한도 전량청산")
+        liquidate = halted and self.cfg.risk.close_all_on_daily_limit
+        if liquidate:  # 정지된 날에는 남은 포지션이 없어질 때까지 사이클마다
+            for p in self.broker.positions(magic):
+                self._close(p, p.comment, "일일손실한도 전량청산")
 
         # 3) 종목별 처리
         for sc in self.cfg.symbols:
             try:
-                self._process_symbol(sc, halted)
+                self._process_symbol(sc, halted, liquidate)
             except Exception as exc:
                 log.exception("[%s] 처리 중 오류", sc.key)
                 self._notify_error(f"[{sc.key}] 오류: {exc}")
@@ -106,13 +136,17 @@ class Engine:
             self.active_symbols[sc.key] = self.broker.resolve_symbol(sc)
         return self.active_symbols[sc.key]
 
-    def _process_symbol(self, sc: SymbolConfig, halted: bool) -> None:
+    def _process_symbol(self, sc: SymbolConfig, halted: bool, liquidate: bool) -> None:
         magic = self.cfg.magic
         symbol = self.broker.resolve_symbol(sc)
         prev_active = self.active_symbols.get(sc.key)
         self.active_symbols[sc.key] = symbol
         if prev_active and prev_active != symbol:
             self.notifier.send(f"[{sc.key}] 활성 월물 변경: {prev_active} → {symbol}")
+
+        # 새 월물의 봉이 모자라거나 조회에 실패해도 이전 월물은 청산되도록 시세 조회보다 먼저 한다
+        if sc.is_futures:
+            self._roll_over(sc, symbol, reopen=sc.roll_reopen and not liquidate)
 
         strategies = self.strategies[sc.key]
         warmup = max(s.warmup_bars() for s in strategies.values())
@@ -127,17 +161,6 @@ class Engine:
         )
 
         mine = [p for p in self.broker.positions(magic) if sc.owns_symbol(p.symbol, symbol)]
-
-        # 선물 롤오버: 이전 월물 포지션을 청산하고 (옵션) 새 월물로 같은 방향 재진입
-        if sc.is_futures:
-            for p in [p for p in mine if p.symbol != symbol]:
-                if not self._close(p, p.comment, f"롤오버 청산 → {symbol}", key=sc.key):
-                    continue
-                if sc.roll_reopen:
-                    a = atr(df, self.cfg.risk.sl_atr_period).iloc[-1]
-                    self._open(sc, symbol, p.direction, a, p.comment or sc.strategies[0], "롤오버 재진입",
-                               volume=p.volume)
-            mine = [p for p in self.broker.positions(magic) if sc.owns_symbol(p.symbol, symbol)]
 
         # 새 봉이 완성됐을 때만 신호 판단
         bar_time = df.index[-1]
@@ -155,18 +178,23 @@ class Engine:
         )
 
         pos = next((p for p in mine if p.symbol == symbol), None)
+        old_contracts = [p for p in mine if p.symbol != symbol]  # 롤오버 청산이 아직 안 된 이전 월물
 
-        # 반대 신호 청산
-        if pos is not None:
-            name = pos.comment if pos.comment in signals else sc.strategies[0]
+        # 반대 신호 청산. 이전 월물은 이 표시가 있으면 늦게 청산돼도 재진입하지 않는다
+        for p in old_contracts + ([pos] if pos is not None else []):
+            name = p.comment if p.comment in signals else sc.strategies[0]
             sig = signals[name]
-            if (pos.direction > 0 and bool(sig["exit_long"])) or (pos.direction < 0 and bool(sig["exit_short"])):
-                if not self._close(pos, name, "반대 신호", key=sc.key):
-                    return
-                pos = None
+            if (p.direction > 0 and bool(sig["exit_long"])) or (p.direction < 0 and bool(sig["exit_short"])):
+                if not self._close(p, name, "반대 신호", key=sc.key):
+                    self.pending_exits[p.ticket] = (p, name, sc.key)
+                elif p is pos:
+                    pos = None
 
-        # 신규 진입 (종목당 1포지션)
+        # 신규 진입 (종목당 1포지션). 이전 월물이나 청산이 끝나지 않은 포지션이 있으면 진입하지 않는다
         if pos is not None:
+            return
+        if old_contracts or any(p.ticket in self.pending_exits for p in mine):
+            log.info("[%s] 청산되지 않은 포지션이 있어 진입 보류", sc.key)
             return
         if halted:
             log.info("[%s] 일일손실 한도로 진입 보류", sc.key)
@@ -178,7 +206,12 @@ class Engine:
         for name in sc.strategies:
             sig = signals[name]
             direction = int(sig["entry"])
-            if direction == 0 or pd.isna(sig["atr"]):
+            if direction == 0:
+                continue
+            if not valid_atr(float(sig["atr"])):
+                self._notify_error(
+                    f"[{sc.key}] {name} {DIR_NAME[direction]} 신호 있으나 ATR({sig['atr']})이 유효하지 않아 진입 보류"
+                )
                 continue
             if sc.max_spread_points > 0:
                 spread = self.broker.spread_points(symbol)
@@ -190,6 +223,32 @@ class Engine:
                     return
             self._open(sc, symbol, direction, float(sig["atr"]), name, "진입 신호")
             return
+
+    def _roll_over(self, sc: SymbolConfig, symbol: str, reopen: bool) -> None:
+        """선물 롤오버: 이전 월물 포지션을 청산하고 (옵션) 새 월물로 같은 방향 재진입."""
+        def old_contracts() -> list[Position]:
+            return [p for p in self.broker.positions(self.cfg.magic)
+                    if sc.owns_symbol(p.symbol, symbol) and p.symbol != symbol]
+
+        closed = []
+        for p in old_contracts():
+            exiting = p.ticket in self.pending_exits  # 반대 신호가 난 포지션은 청산만 하고 재진입하지 않는다
+            if self._close(p, p.comment, f"롤오버 청산 → {symbol}", key=sc.key) and not exiting:
+                closed.append(p)
+        if not closed or not reopen:
+            return
+        if old_contracts():
+            self._notify_error(f"[{sc.key}] 이전 월물 포지션이 남아 있어 {symbol} 롤오버 재진입을 하지 않습니다")
+            return
+        try:
+            df = self.broker.get_rates(symbol, sc.timeframe, sc.history_bars)
+            a = float(atr(df, self.cfg.risk.sl_atr_period).iloc[-1])
+        except Exception as exc:
+            log.exception("[%s] 롤오버 재진입용 시세 조회 실패", sc.key)
+            self._notify_error(f"[{sc.key}] {symbol} 손절가를 계산할 수 없어 롤오버 재진입을 하지 않습니다: {exc}")
+            return
+        for p in closed:
+            self._open(sc, symbol, p.direction, a, p.comment or sc.strategies[0], "롤오버 재진입", volume=p.volume)
 
     # ------------------------------------------------------------------
     def _in_session(self, sc: SymbolConfig, symbol: str) -> bool:
@@ -230,7 +289,12 @@ class Engine:
               strategy: str, reason: str, volume: float | None = None) -> bool:
         tick = self.broker.get_tick(symbol)
         price = tick.ask if direction > 0 else tick.bid
-        sl = price - direction * atr_value * self.cfg.risk.sl_atr_mult
+        sl = stop_price(price, direction, atr_value, self.cfg.risk.sl_atr_mult)
+        if sl is None:
+            self._notify_error(
+                f"[{sc.key}] {symbol} {DIR_NAME[direction]} {reason} 보류: 유효한 손절가를 계산할 수 없습니다 (ATR {atr_value})"
+            )
+            return False
         if volume is None:  # 롤오버 재진입은 기존 수량 유지
             volume = self._volume(sc, symbol, direction, price, sl)
             if volume <= 0:
@@ -247,11 +311,25 @@ class Engine:
         return True
 
     def _close(self, pos: Position, strategy: str, reason: str, key: str = "") -> bool:
-        res = self.broker.close_position(pos, self.cfg.magic, f"{strategy} exit")
+        """청산을 한 번 시도한다. 다 닫혔으면 True. 거부·예외·일부 체결이면 False (예외를 내지 않는다)."""
+        if pos.ticket in self._close_tried:
+            return False
+        self._close_tried.add(pos.ticket)
+        try:
+            res = self.broker.close_position(pos, self.cfg.magic, f"{strategy} exit")
+        except Exception as exc:
+            log.exception("%s 청산 중 오류(#%s)", pos.symbol, pos.ticket)
+            self._notify_error(f"{pos.symbol} 청산 실패(#{pos.ticket}): {exc}")
+            return False
         if not res.ok:
             self._notify_error(f"{pos.symbol} 청산 실패(#{pos.ticket}): {res.message}")
             return False
+        if res.volume and res.volume < pos.volume - 1e-9:  # 일부만 체결: 나머지는 아직 보유 중
+            part = replace(pos, volume=res.volume, profit=pos.profit * res.volume / pos.volume)
+            self._record("close", part, res.price, strategy, f"{reason} (일부 체결)", part.profit, key=key)
+            return False
         self.known_positions.pop(pos.ticket, None)
+        self.pending_exits.pop(pos.ticket, None)
         self._record("close", pos, res.price, strategy, reason, pos.profit, key=key)
         return True
 
