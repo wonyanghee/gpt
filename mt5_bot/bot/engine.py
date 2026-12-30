@@ -8,7 +8,7 @@ from datetime import date, datetime
 
 import pandas as pd
 
-from .broker import Broker, Position
+from .broker import Broker, BrokerError, Position
 from .config import BotConfig, SymbolConfig
 from .indicators import atr
 from .notify import Notifier, TradeLog
@@ -81,7 +81,7 @@ class Engine:
         self.known_positions: dict[int, Position] = {}
         self.active_symbols: dict[str, str] = {}
         # 반대 신호 청산이 끝나지 않은 포지션: 티켓 → (포지션, 전략, 종목 key). 성공할 때까지 사이클마다 재시도.
-        # 포지션 조회에 안 보여도 지우지 않는다(조회 실패도 빈 목록으로 온다). 조회에 있는 티켓만 청산하므로 안전하다.
+        # 조회가 잠깐 비어도 재시도를 잃지 않게, 안 보인다고 지우지 않는다. 조회에 있는 티켓만 청산하므로 안전하다.
         self.pending_exits: dict[int, tuple[Position, str, str]] = {}
         self._close_tried: set[int] = set()  # 이번 사이클에 청산을 시도한 티켓 (한 사이클에 한 번만)
 
@@ -118,7 +118,7 @@ class Engine:
             )
         liquidate = halted and self.cfg.risk.close_all_on_daily_limit
         if liquidate:  # 정지된 날에는 남은 포지션이 없어질 때까지 사이클마다
-            for p in self.broker.positions(magic):
+            for p in current.values():  # 다시 조회하지 않는다. 위에서 이미 시도한 티켓은 _close 가 건너뛴다
                 self._close(p, p.comment, "일일손실한도 전량청산")
 
         # 3) 종목별 처리
@@ -226,19 +226,23 @@ class Engine:
 
     def _roll_over(self, sc: SymbolConfig, symbol: str, reopen: bool) -> None:
         """선물 롤오버: 이전 월물 포지션을 청산하고 (옵션) 새 월물로 같은 방향 재진입."""
-        def old_contracts() -> list[Position]:
-            return [p for p in self.broker.positions(self.cfg.magic)
-                    if sc.owns_symbol(p.symbol, symbol) and p.symbol != symbol]
+        def held() -> list[Position]:
+            return [p for p in self.broker.positions(self.cfg.magic) if sc.owns_symbol(p.symbol, symbol)]
 
         closed = []
-        for p in old_contracts():
+        for p in [p for p in held() if p.symbol != symbol]:
             exiting = p.ticket in self.pending_exits  # 반대 신호가 난 포지션은 청산만 하고 재진입하지 않는다
             if self._close(p, p.comment, f"롤오버 청산 → {symbol}", key=sc.key) and not exiting:
                 closed.append(p)
         if not closed or not reopen:
             return
-        if old_contracts():
-            self._notify_error(f"[{sc.key}] 이전 월물 포지션이 남아 있어 {symbol} 롤오버 재진입을 하지 않습니다")
+        try:
+            remaining = held()
+        except Exception as exc:  # 남은 포지션을 모르므로 이번 사이클은 이 종목을 더 처리하지 않는다
+            raise BrokerError(f"보유 포지션을 확인할 수 없어 {symbol} 롤오버 재진입을 하지 않습니다: {exc}") from exc
+        if remaining:
+            what = "이전 월물" if any(p.symbol != symbol for p in remaining) else "새 월물"
+            self._notify_error(f"[{sc.key}] {what} 포지션이 있어 {symbol} 롤오버 재진입을 하지 않습니다")
             return
         try:
             df = self.broker.get_rates(symbol, sc.timeframe, sc.history_bars)
@@ -247,8 +251,10 @@ class Engine:
             log.exception("[%s] 롤오버 재진입용 시세 조회 실패", sc.key)
             self._notify_error(f"[{sc.key}] {symbol} 손절가를 계산할 수 없어 롤오버 재진입을 하지 않습니다: {exc}")
             return
-        for p in closed:
-            self._open(sc, symbol, p.direction, a, p.comment or sc.strategies[0], "롤오버 재진입", volume=p.volume)
+        if len(closed) > 1:
+            self._notify_error(f"[{sc.key}] 이전 월물 포지션 {len(closed)}개 중 1개만 {symbol} 로 재진입합니다 (종목당 1포지션)")
+        p = closed[0]
+        self._open(sc, symbol, p.direction, a, p.comment or sc.strategies[0], "롤오버 재진입", volume=p.volume)
 
     # ------------------------------------------------------------------
     def _in_session(self, sc: SymbolConfig, symbol: str) -> bool:

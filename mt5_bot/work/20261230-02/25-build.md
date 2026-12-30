@@ -75,3 +75,56 @@
   - 일일 손익 조회가 실패하면 그 사이클의 한도 청산과 종목 처리는 건너뛴다(앞 작업 문제 1). A 의 재시도는 그 전에 하므로 영향이 없다.
   - 정지 상태와 청산 대기를 파일에 저장하면 재시작 문제가 없어진다.
 - 데모 실행으로 `logs/demo_trades.csv` 를 덮어썼다.
+
+## 보완 1회차
+`00-order.md` 개정 1(G~K)과 `30-verify.md` 문제 1, 2, 3, 6 을 반영했다. 문제 4, 5 는 지시대로 고치지 않았다.
+
+### 바꾼 것
+| 파일 | 내용 | 기준 |
+|---|---|---|
+| `bot/broker.py` `positions`, `daily_pnl`, 새 내부 함수 `_rows` | 조회 결과가 `None` 이고 `last_error()` 가 성공 코드(1)가 아니면 `BrokerError`. `None` 이어도 성공이면 "없음" | G, H |
+| `bot/broker.py` `open_position` | 호가 단위로 반올림한 손절가가 매수는 진입가 이상이거나 0 이하, 매도는 진입가 이하이면 주문하지 않고 `ok=False` | J |
+| `bot/engine.py` `_roll_over` | 청산 뒤 다시 조회해 이전 월물이든 새 월물이든 남아 있으면 재진입하지 않음. 이전 월물이 여러 개여도 재진입은 1개(조회 순서상 첫 번째)만 하고 알림. 확인 조회가 실패하면 그 사이클은 이 종목을 더 처리하지 않음 | G, I |
+| `bot/engine.py` `run_once` | 한도 전량청산은 다시 조회하지 않고 사이클 첫 조회 결과를 사용. 조회 예외로 전량청산이 막히는 지점을 줄임 | D, G |
+| `README.md` | 조회 실패 처리, 종목당 1포지션 설명 | |
+| `tests/fake_mt5.py` | 가짜 `MetaTrader5` 모듈 (헤징 계좌) | |
+
+G-1 은 엔진을 고치지 않아도 성립한다. 봉을 "판단 끝"으로 표시하기 전에 포지션을 조회하므로, 조회가 예외를 내면 표시되지 않는다. 테스트로 고정했다.
+
+### 추가한 테스트
+`tests/test_mt5_failures.py` (실제 `MT5Broker` + 가짜 모듈)
+- G `test_query_failure_at_any_point_never_doubles_positions`: 6개 상황(미보유, 보유, 청산 대기, 롤오버, 롤오버 대기, 한도 청산) × 한 사이클의 1~5번째 포지션 조회 × 한 번만/그 뒤 계속 실패 × 청산 성공/거부 = 120건. 포지션이 2개가 되지 않고, 실패한 사이클에 진입이 없고, 가짜 "서버측 청산" 행이 없고, 회복 뒤 청산이 이어지는지 확인. 5번째 조회는 롤오버 재진입이 이미 끝난 뒤라 "진입 없음" 확인에서만 뺐다.
+- G `test_positions_failure_raises_and_empty_is_empty`, `test_entry_works_when_there_is_really_no_position`, `test_unknown_positions_after_roll_close_skip_reopen`
+- G-1 `test_new_bar_is_judged_after_recovery_within_the_same_bar`
+- H `test_daily_pnl_raises_on_failed_queries`, `test_daily_pnl_is_zero_without_deals`, `test_no_entry_while_daily_loss_is_unknown`
+- J `test_stop_equal_to_entry_after_rounding_is_refused`, `test_stop_rounded_to_zero_is_refused`, `test_tiny_atr_entry_is_notified_not_sent`
+
+`tests/test_exit_retry.py`
+- I `test_no_reopen_when_new_contract_is_already_held`, `test_several_old_positions_reopen_only_one`
+- K `test_same_ticket_with_other_direction_or_symbol_is_not_closed`
+- 기존 테스트 2건을 새 동작에 맞춤: 알림 문구("남아"→"있어"), 한도 청산의 조회가 한 번 줄어 빈 조회 횟수를 2→1 로 바꿈. 확인하는 결과(주문·보유)는 그대로다.
+
+검출력: 보완 전 코드에 새 테스트를 돌리면 G~J 의 테스트가 실패한다(K 는 테스트만 추가라 통과). 새 코드에 결함 11종을 하나씩 넣으면(종목 비교 제거, 방향 비교 제거 포함) 11종 모두 잡힌다.
+
+### 자동 검사
+- tools/check.py 결과: 통과 (281건, 데모 115건 / 27건, 안전장치)
+- 기준값 변경: 없음
+- 이 작업 시작 전(`7fa2c67`)과 데모 비교: JSON 바이트까지 같음. 거래 기록 231행이 `time` 외 모두 같음.
+
+### 리스크에 영향이 있는 부분
+- **청산이 새로 멈추는 경로가 있다 (H 의 결과, 재현함)**: 거래 내역 조회(`history_deals_get`)만 실패하면 전에는 손실 0 으로 보고 계속 진행해 반대 신호 청산을 했다. 이제는 그 사이클이 손익 조회에서 끝나 **새 반대 신호 청산, 롤오버 청산, 한도 청산을 하지 않는다**.
+  - 같은 봉 안에서 회복되면 그때 청산한다.
+  - 새 봉이 나온 뒤에 회복되면, 지난 봉에만 있던 청산 신호는 잃는다. 다음 반대 신호나 손절까지 보유한다.
+  - 이미 대기 중인 청산 재시도는 손익 조회보다 먼저 하므로 계속된다. 서버 손절도 그대로 있다.
+  - 문제 4 와 같은 구조라 "하지 않는 것"에 해당한다고 보고 고치지 않았다.
+- 포지션 조회가 실패하는 사이클에는 무엇을 보유했는지 몰라 청산도 하지 않는다. 전에도 빈 목록이어서 청산하지 못했다.
+- `positions_get()` 이 실제로는 포지션이 없는데 `None` 과 오류 코드를 함께 준다면 봇이 매 사이클 멈춘다. 진입하지 않는 쪽이라 안전하지만 매매가 되지 않는다.
+
+### 확인하지 못한 것
+- 실제 MT5 의 `last_error()` 값. 성공이 1 이고 조회마다 갱신된다는 것은 라이브러리 지식에 따른 전제다.
+- 네팅 계좌의 실제 동작. K 는 가짜 브로커로만 확인했다.
+
+### 감독관에게
+- **H 로 생긴 청산 경로를 어떻게 할지 판단이 필요하다.** `developer.md` 의 "청산과 손절은 어떤 필터로도 막지 않습니다"와 부딪힌다. 손익 조회가 실패하면 신규 진입만 막고 청산과 롤오버 청산은 계속하게 하면 해결되고, 문제 4 의 손익 조회 부분도 함께 풀린다. `engine.py` 만 고치면 된다. 이 작업에 넣을지 별도 작업으로 할지 정해 달라.
+- 같은 종목 포지션이 이미 2개인 상태로 시작하면 반대 신호 때 하나만 청산하고 반대로 진입하는 기존 동작은 그대로다(`30-verify.md` 문제 2 의 "이어지는 문제"). 개정 1 에 없어 고치지 않았다.
+- 데모 실행으로 `logs/demo_trades.csv` 를 다시 덮어썼다.

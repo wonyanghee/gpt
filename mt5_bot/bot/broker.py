@@ -18,6 +18,8 @@ from .config import SymbolConfig
 
 log = logging.getLogger(__name__)
 
+MT5_OK = 1  # MetaTrader5.RES_S_OK: last_error() 의 성공 코드
+
 
 class BrokerError(RuntimeError):
     pass
@@ -214,9 +216,18 @@ class MT5Broker(Broker):
         return self.get_tick(symbol).time
 
     # -- 포지션/주문 -----------------------------------------------------------
+    def _rows(self, rows, what: str):
+        """MT5 목록 조회 결과. 조회 실패(None + 오류 코드)를 '없음'으로 보지 않고 예외를 낸다."""
+        if rows is None:
+            error = self.mt5.last_error()
+            if error[0] != MT5_OK:
+                raise BrokerError(f"{what} 조회 실패: {error}")
+            return ()
+        return rows
+
     def positions(self, magic: int) -> list[Position]:
         out = []
-        for p in self.mt5.positions_get() or ():
+        for p in self._rows(self.mt5.positions_get(), "포지션"):
             if p.magic != magic:
                 continue
             out.append(
@@ -267,6 +278,9 @@ class MT5Broker(Broker):
         min_dist = info.trade_stops_level * info.point
         sl = min(sl, price - min_dist) if direction > 0 else max(sl, price + min_dist)
         sl = round(sl, info.digits)
+        # 반올림으로 진입가와 같아지거나 0(= 손절 없음)이 된 손절가로는 주문하지 않는다
+        if not (0 < sl < price if direction > 0 else sl > price):
+            return OrderResult(False, message=f"손절가가 유효하지 않아 주문하지 않음: 진입가 {price}, 손절가 {sl}")
         vol = self._normalize_volume(info, volume)
         result = self._send(
             {
@@ -318,13 +332,13 @@ class MT5Broker(Broker):
         mt5 = self.mt5
         now = self.server_now(ref_symbol)
         day_start = datetime(now.year, now.month, now.day, tzinfo=timezone.utc)
-        deals = mt5.history_deals_get(day_start, day_start + timedelta(days=1)) or ()
+        deals = self._rows(mt5.history_deals_get(day_start, day_start + timedelta(days=1)), "거래 내역")
         realized = sum(
             d.profit + d.commission + d.swap + getattr(d, "fee", 0.0)
             for d in deals
             if d.type in (mt5.DEAL_TYPE_BUY, mt5.DEAL_TYPE_SELL)
         )
-        floating = sum(p.profit for p in mt5.positions_get() or ())
+        floating = sum(p.profit for p in self._rows(mt5.positions_get(), "포지션"))
         balance = self.account_balance()
         return day_start.date(), realized + floating, balance - realized
 

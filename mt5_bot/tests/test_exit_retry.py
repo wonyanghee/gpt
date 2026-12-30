@@ -132,7 +132,7 @@ def test_exit_retry_survives_quote_failures_and_empty_position_query(tmp_path):
     broker.fail_close[1] = "reject"
     engine = make_engine(tmp_path, broker, strat)
     engine.run_once()
-    held, broker.open_positions = broker.open_positions, []  # MT5 는 조회 실패도 빈 목록으로 온다
+    held, broker.open_positions = broker.open_positions, []  # 조회가 잠깐 빔
     engine.run_once()
     broker.open_positions = held
     broker.fail_close.clear()
@@ -167,6 +167,22 @@ def test_failed_exit_does_not_block_other_symbol(tmp_path, fail):
     engine = make_engine(tmp_path, broker, strat, CFD + [{"key": "GOLD", "symbol": "XAUUSD"}])
     engine.run_once()
     assert opens(broker) == [("XAUUSD", -1)]
+
+
+@pytest.mark.parametrize("other", [pos(1, direction=-1), pos(1, symbol="XAUUSD")])
+def test_same_ticket_with_other_direction_or_symbol_is_not_closed(tmp_path, other):
+    broker, strat = cfd_broker(pos(1)), FakeStrategy(exit_long=True)
+    broker.set_symbol("XAUUSD")
+    broker.fail_close[1] = "reject"
+    engine = make_engine(tmp_path, broker, strat)
+    engine.run_once()
+    broker.fail_close.clear()
+    strat.exit_long = False
+    broker.open_positions[:] = [other]
+    engine.run_once()
+    next_bar(broker)
+    engine.run_once()
+    assert closes(broker) == [1] and broker.open_positions == [other]
 
 
 # -- B. 무효 손절가 -----------------------------------------------------------------
@@ -247,7 +263,29 @@ def test_one_remaining_old_position_blocks_reopen_of_the_other(tmp_path, fail):
     engine = make_engine(tmp_path, broker, FakeStrategy(entry=1), FUTURES)
     engine.run_once()
     assert closes(broker) == [1, 2] and opens(broker) == []
-    assert said(engine, "이전 월물 포지션이 남아")
+    assert said(engine, "이전 월물 포지션이 있어")
+
+
+@pytest.mark.parametrize("fail", [None, *FAILS])
+def test_no_reopen_when_new_contract_is_already_held(tmp_path, fail):
+    broker = futures_broker(pos(1, OLD), pos(2, NEW))
+    broker.fail_close[1] = fail
+    engine = make_engine(tmp_path, broker, FakeStrategy(entry=1), FUTURES)
+    engine.run_once()
+    broker.fail_close.clear()
+    engine.run_once()
+    engine.run_once()
+    assert opens(broker) == [] and [p.ticket for p in broker.open_positions] == [2]
+    assert said(engine, "새 월물 포지션이 있어")
+
+
+def test_several_old_positions_reopen_only_one(tmp_path):
+    broker = futures_broker(pos(1, OLD, volume=2), pos(2, OLD))
+    engine = make_engine(tmp_path, broker, FakeStrategy(entry=1), FUTURES)
+    engine.run_once()
+    engine.run_once()
+    assert closes(broker) == [1, 2] and opens(broker) == [(NEW, 1)]
+    assert [p.volume for p in broker.open_positions] == [2] and said(engine, "1개만")
 
 
 def test_old_contract_with_exit_signal_is_not_reopened(tmp_path):
@@ -356,7 +394,7 @@ def test_repeated_failure_alert_is_deduplicated(tmp_path, monkeypatch, fail):
 
 
 # -- 포지션 조회가 잠깐 빈 목록을 돌려줘 앞 단계의 청산을 건너뛴 경우 -------------------------
-@pytest.mark.parametrize("case, empty_calls", [("daily_limit", 2), ("exit_signal", 1)])
+@pytest.mark.parametrize("case, empty_calls", [("daily_limit", 1), ("exit_signal", 1)])
 def test_rollover_does_not_reopen_what_should_only_be_closed(tmp_path, case, empty_calls):
     broker, strat = futures_broker(pos(symbol=OLD)), FakeStrategy(exit_long=case == "exit_signal")
     broker.fail_close[1] = "reject"
