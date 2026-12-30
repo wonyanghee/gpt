@@ -141,8 +141,7 @@ def test_exit_retry_survives_quote_failures_and_empty_position_query(tmp_path):
         raise BrokerError("조회 실패")
 
     broker.daily_pnl = broker.get_rates = broker.resolve_symbol = fail
-    with pytest.raises(BrokerError):
-        engine.run_once()
+    engine.run_once()
     assert closes(broker) == [1, 1] and broker.open_positions == []
 
 

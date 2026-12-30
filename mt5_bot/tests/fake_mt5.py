@@ -23,6 +23,7 @@ class FakeMT5:
         self.symbols = {*symbols, *contracts}
         self.contracts = contracts  # 거래 가능한 월물 (만기가 가까운 순서)
         self.bars = 100
+        self.day = 0  # 호가 시각을 며칠 뒤로
         self.bid, self.ask, self.digits = 100.0, 100.2, 2
         self.held: list = []
         self.deals: list = []
@@ -33,6 +34,7 @@ class FakeMT5:
         self.calls = 0  # positions_get 호출 횟수
         self.fail_positions = lambda call: False
         self.fail_deals = False
+        self.no_tick: set[str] = set()  # 호가 조회가 실패하는 종목
         self.none_when_empty = False
 
     def hold(self, ticket, symbol, direction=1, volume=1.0, profit=0.0, magic=240001):
@@ -70,7 +72,9 @@ class FakeMT5:
         return tuple(NS(name=s, trade_mode=4, expiration_time=FAR + i) for i, s in enumerate(self.contracts))
 
     def symbol_info_tick(self, symbol):
-        return NS(bid=self.bid, ask=self.ask, time=T0 + 43200)
+        if symbol in self.no_tick:
+            return None
+        return NS(bid=self.bid, ask=self.ask, time=T0 + 43200 + 86400 * self.day)
 
     def copy_rates_from_pos(self, symbol, timeframe, start, count):
         rows = [(T0 + 900 * i, 100.0, 100.5, 99.5, 100.0, 100) for i in range(self.bars)]

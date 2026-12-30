@@ -84,6 +84,7 @@ class Engine:
         # 조회가 잠깐 비어도 재시도를 잃지 않게, 안 보인다고 지우지 않는다. 조회에 있는 티켓만 청산하므로 안전하다.
         self.pending_exits: dict[int, tuple[Position, str, str]] = {}
         self._close_tried: set[int] = set()  # 이번 사이클에 청산을 시도한 티켓 (한 사이클에 한 번만)
+        self._last_halted = False  # 마지막으로 손익 확인에 성공했을 때 한도 정지 상태였는가
 
     # ------------------------------------------------------------------
     def run_once(self) -> None:
@@ -108,23 +109,33 @@ class Engine:
                 if (p.symbol, p.direction) == (old.symbol, old.direction):
                     self._close(p, name, "반대 신호", key=key)
 
-        # 2) 일일 손실 한도
-        ref_symbol = self._ref_symbol()
-        halted, newly, pnl, start_bal = self.risk.is_halted(self.broker, ref_symbol)
-        if newly:
-            self.notifier.send(
-                f"일일 최대손실 도달: 오늘 손익 {pnl:,.2f} / 시작잔고 {start_bal:,.2f} "
-                f"({self.cfg.risk.daily_max_loss_pct}%). 오늘 신규 진입 중단"
-            )
-        liquidate = halted and self.cfg.risk.close_all_on_daily_limit
-        if liquidate:  # 정지된 날에는 남은 포지션이 없어질 때까지 사이클마다
+        # 2) 일일 손실 한도. 손익을 모르면 진입만 막고 청산은 계속한다
+        close_all = self.cfg.risk.close_all_on_daily_limit
+        entry_block = ""  # 신규 진입을 막는 이유
+        reopen = True  # 롤오버 재진입 허용
+        try:
+            halted, newly, pnl, start_bal = self.risk.is_halted(self.broker, self._ref_symbol())
+        except Exception as exc:
+            log.exception("오늘 손익 조회 실패")
+            self._notify_error(f"오늘 손익을 확인할 수 없어 신규 진입을 하지 않습니다: {exc}")
+            entry_block, reopen = "오늘 손익을 확인할 수 없어", not close_all
+        else:
+            self._last_halted = halted
+            if halted:
+                entry_block, reopen = "일일손실 한도로", not close_all
+            if newly:
+                self.notifier.send(
+                    f"일일 최대손실 도달: 오늘 손익 {pnl:,.2f} / 시작잔고 {start_bal:,.2f} "
+                    f"({self.cfg.risk.daily_max_loss_pct}%). 오늘 신규 진입 중단"
+                )
+        if close_all and self._last_halted:  # 정지된 날에는 남은 포지션이 없어질 때까지 사이클마다
             for p in current.values():  # 다시 조회하지 않는다. 위에서 이미 시도한 티켓은 _close 가 건너뛴다
                 self._close(p, p.comment, "일일손실한도 전량청산")
 
         # 3) 종목별 처리
         for sc in self.cfg.symbols:
             try:
-                self._process_symbol(sc, halted, liquidate)
+                self._process_symbol(sc, entry_block, reopen)
             except Exception as exc:
                 log.exception("[%s] 처리 중 오류", sc.key)
                 self._notify_error(f"[{sc.key}] 오류: {exc}")
@@ -136,7 +147,7 @@ class Engine:
             self.active_symbols[sc.key] = self.broker.resolve_symbol(sc)
         return self.active_symbols[sc.key]
 
-    def _process_symbol(self, sc: SymbolConfig, halted: bool, liquidate: bool) -> None:
+    def _process_symbol(self, sc: SymbolConfig, entry_block: str, reopen: bool) -> None:
         magic = self.cfg.magic
         symbol = self.broker.resolve_symbol(sc)
         prev_active = self.active_symbols.get(sc.key)
@@ -146,7 +157,7 @@ class Engine:
 
         # 새 월물의 봉이 모자라거나 조회에 실패해도 이전 월물은 청산되도록 시세 조회보다 먼저 한다
         if sc.is_futures:
-            self._roll_over(sc, symbol, reopen=sc.roll_reopen and not liquidate)
+            self._roll_over(sc, symbol, reopen=sc.roll_reopen and reopen)
 
         strategies = self.strategies[sc.key]
         warmup = max(s.warmup_bars() for s in strategies.values())
@@ -196,8 +207,8 @@ class Engine:
         if old_contracts or any(p.ticket in self.pending_exits for p in mine):
             log.info("[%s] 청산되지 않은 포지션이 있어 진입 보류", sc.key)
             return
-        if halted:
-            log.info("[%s] 일일손실 한도로 진입 보류", sc.key)
+        if entry_block:
+            log.info("[%s] %s 진입 보류", sc.key, entry_block)
             return
         if not self._in_session(sc, symbol):
             if any(int(sig["entry"]) != 0 for sig in signals.values()):
