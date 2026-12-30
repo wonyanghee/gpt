@@ -131,7 +131,7 @@ class Engine:
         # 선물 롤오버: 이전 월물 포지션을 청산하고 (옵션) 새 월물로 같은 방향 재진입
         if sc.is_futures:
             for p in [p for p in mine if p.symbol != symbol]:
-                if not self._close(p, p.comment, f"롤오버 청산 → {symbol}"):
+                if not self._close(p, p.comment, f"롤오버 청산 → {symbol}", key=sc.key):
                     continue
                 if sc.roll_reopen:
                     a = atr(df, self.cfg.risk.sl_atr_period).iloc[-1]
@@ -161,7 +161,7 @@ class Engine:
             name = pos.comment if pos.comment in signals else sc.strategies[0]
             sig = signals[name]
             if (pos.direction > 0 and bool(sig["exit_long"])) or (pos.direction < 0 and bool(sig["exit_short"])):
-                if not self._close(pos, name, "반대 신호"):
+                if not self._close(pos, name, "반대 신호", key=sc.key):
                     return
                 pos = None
 
@@ -246,21 +246,50 @@ class Engine:
         self._record("open", pos, pos.price_open, strategy, reason, None, key=sc.key)
         return True
 
-    def _close(self, pos: Position, strategy: str, reason: str) -> bool:
+    def _close(self, pos: Position, strategy: str, reason: str, key: str = "") -> bool:
         res = self.broker.close_position(pos, self.cfg.magic, f"{strategy} exit")
         if not res.ok:
             self._notify_error(f"{pos.symbol} 청산 실패(#{pos.ticket}): {res.message}")
             return False
         self.known_positions.pop(pos.ticket, None)
-        self._record("close", pos, res.price, strategy, reason, pos.profit)
+        self._record("close", pos, res.price, strategy, reason, pos.profit, key=key)
         return True
 
+    def _key_for(self, symbol: str) -> str:
+        """포지션 종목명 → 설정의 key (선물은 이전 월물 포함). 설정에 없는 종목이면 빈칸."""
+        def active(sc: SymbolConfig) -> str:
+            return self.active_symbols.get(sc.key) or sc.symbol or ""
+
+        for sc in self.cfg.symbols:
+            if symbol == active(sc):
+                return sc.key
+        owners = [sc for sc in self.cfg.symbols if sc.owns_symbol(symbol, active(sc))]
+        # root 가 겹치면(예: GC, GCX) 더 길게 일치하는 쪽
+        return max(owners, key=lambda sc: len(sc.root or "")).key if owners else ""
+
+    def _server_time(self, symbol: str) -> str:
+        """기록용 브로커 서버 시각. 조회하지 못하면 빈칸."""
+        try:
+            now = self.broker.server_now(symbol)
+            if now.year <= 1970:  # MT5 는 받은 호가가 없으면 시각을 0 으로 준다
+                return ""
+            return now.isoformat(timespec="seconds")
+        except Exception as exc:
+            log.warning("%s 서버 시각 조회 실패, 기록의 server_time 을 비웁니다: %s", symbol, exc)
+            return ""
+
     def _record(self, action, pos: Position, price, strategy, reason, profit, key: str = "") -> None:
-        self.trade_log.write(
-            key=key, symbol=pos.symbol, action=action, direction=DIR_NAME.get(pos.direction, pos.direction),
+        row = dict(
+            key=key or self._key_for(pos.symbol), symbol=pos.symbol, action=action,
+            direction=DIR_NAME.get(pos.direction, pos.direction),
             volume=pos.volume, price=price, sl=pos.sl, strategy=strategy, reason=reason,
-            ticket=pos.ticket, profit=profit,
+            ticket=pos.ticket, profit=profit, server_time=self._server_time(pos.symbol),
         )
+        try:
+            self.trade_log.write(**row)
+        except Exception as exc:  # 기록 실패(파일 잠김, 디스크 등)가 매매를 막으면 안 됨
+            log.exception("거래 기록 실패, 기록하지 못한 행: %s", row)
+            self._notify_error(f"거래 기록 실패: {exc}")
         label = {"open": "진입", "close": "청산", "stop": "손절", "closed_by_server": "종료"}.get(action, action)
         text = f"{label} {pos.symbol} {DIR_NAME.get(pos.direction, '')} {pos.volume}랏"
         if price is not None:

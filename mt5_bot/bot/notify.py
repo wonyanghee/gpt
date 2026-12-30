@@ -65,6 +65,7 @@ class TradeLog:
     FIELDS = [
         "time", "mode", "key", "symbol", "action", "direction", "volume",
         "price", "sl", "strategy", "reason", "ticket", "profit",
+        "server_time",
     ]
 
     def __init__(self, path: Path, mode: str):
@@ -72,8 +73,31 @@ class TradeLog:
         self.mode = mode
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
+    def _header(self) -> list[str] | None:
+        """기존 파일의 첫 줄(열 이름). 파일이 없거나 비어 있으면 None."""
+        if not self.path.exists() or self.path.stat().st_size == 0:
+            return None
+        with self.path.open("rb") as f:  # 본문 인코딩이 바뀐 파일도 머리글은 읽을 수 있게 첫 줄만 읽는다
+            first = f.readline().decode("utf-8-sig", errors="replace")
+        return next(csv.reader([first]), [])
+
+    def _preserve_old_file(self) -> None:
+        """열이 다른 옛 파일을 <이름>.old-<시각>.csv 로 바꿔 둔다. 이미 있는 파일은 덮어쓰지 않는다."""
+        base = f"{self.path.stem}.old-{datetime.now():%Y%m%d-%H%M%S}"
+        backup = self.path.with_name(base + self.path.suffix)
+        n = 1
+        while backup.exists():
+            backup = self.path.with_name(f"{base}-{n}{self.path.suffix}")
+            n += 1
+        self.path.rename(backup)
+        log.warning("거래 기록의 열 구성이 달라 옛 파일을 %s 로 보존하고 새로 시작합니다", backup.name)
+
     def write(self, **row) -> None:
-        new_file = not self.path.exists()
+        header = self._header()
+        if header is not None and header != self.FIELDS:
+            self._preserve_old_file()  # 실패하면 예외. 열이 다른 파일에 이어 쓰지 않는다
+            header = None
+        new_file = header is None
         row = {"time": datetime.now().isoformat(timespec="seconds"), "mode": self.mode, **row}
         with self.path.open("a", newline="", encoding="utf-8-sig") as f:
             writer = csv.DictWriter(f, fieldnames=self.FIELDS, extrasaction="ignore")
