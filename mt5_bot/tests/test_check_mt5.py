@@ -275,6 +275,20 @@ def test_missing_package_and_failed_connection_explain_what_to_do(run):
     assert code == 1 and "initialize 실패" in out and "로그인" in out and mt5.shutdowns == 1
 
 
+@pytest.mark.parametrize("connected", [True, False])
+def test_failing_shutdown_does_not_hide_the_result(run, connected):
+    mt5 = Terminal("US100")
+    mt5.initialize = lambda *a, **k: connected
+
+    def fail():
+        raise RuntimeError("고장")
+
+    mt5.shutdown = fail
+    code, out = run(mt5)
+    assert code == (0 if connected else 1) and "연결 종료 실패: RuntimeError" in out and "저장한 파일" in out
+    assert ("\n결과: " if connected else "로그인") in out
+
+
 def test_bad_login_variable_is_not_printed(run, monkeypatch):
     monkeypatch.setenv("MT5_LOGIN", "987654321x")
     code, out = run(Terminal("US100"))

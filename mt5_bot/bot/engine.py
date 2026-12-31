@@ -5,7 +5,7 @@ import logging
 import math
 import time
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 
 import pandas as pd
@@ -41,6 +41,16 @@ def stop_price(price: float, direction: int, atr_value: float, mult: float) -> f
     if not math.isfinite(sl) or sl <= 0 or (price - sl) * direction <= 0:
         return None
     return sl
+
+
+@dataclass
+class UnlistedEntry:
+    """진입 주문을 보냈으나 포지션 목록에서 아직 확인하지 못한 것."""
+
+    pos: Position  # 티켓을 모르면 ticket=0
+    confirmed: bool = False  # 성공 응답을 받았는가 (거부·무응답·예외는 체결 여부를 모른다)
+    missing_since: float | None = None  # 연달아 성공한 조회에서 처음 안 보인 시각
+    exit_strategy: str = ""  # 티켓을 모르는 동안 반대 신호를 낸 전략
 
 
 class RiskManager:
@@ -89,9 +99,10 @@ class Engine:
         # 조회가 잠깐 비어도 재시도를 잃지 않게, 안 보인다고 지우지 않는다. 조회에 있는 티켓만 청산하므로 안전하다.
         self.pending_exits: dict[int, tuple[Position, str, str]] = {}
         self._close_tried: set[int] = set()  # 이번 사이클에 청산을 시도한 티켓 (한 사이클에 한 번만)
-        # 진입 주문은 성공했으나 포지션 목록에 아직 안 보이는 것: 종목 key → 포지션. 보일 때까지 그 종목의 진입만 보류한다
-        self.unlisted: dict[str, Position] = {}
-        self._missing_since: dict[str, float] = {}  # 종목 key → 성공한 조회에서 처음 안 보인 시각
+        # 종목 key → 포지션을 아직 확인하지 못한 진입 주문. 보이거나 기다릴 시간이 지날 때까지 그 종목의 진입만 보류한다
+        self.unlisted: dict[str, UnlistedEntry] = {}
+        self._seen: set[int] = set()  # 지금까지 목록에서 봤거나 주문 응답으로 받은 티켓
+        self._last_checked: float | None = None  # 사이클 첫 포지션 조회에 마지막으로 성공한 시각
         self._ordered: set[str] = set()  # 이번 사이클에 진입 주문을 보낸 종목 key (결과와 무관)
         self._last_halted = False  # 마지막으로 손익 확인에 성공했을 때 한도 정지 상태였는가
 
@@ -102,12 +113,12 @@ class Engine:
 
         # 1) 드라이런 비상손절 처리 / 실서버에서 사라진 포지션 감지
         for ev in self.broker.check_stops():
-            self.known_positions.pop(ev.position.ticket, None)
             self._listed([ev.position])
+            self.known_positions.pop(ev.position.ticket, None)
             self._record("stop", ev.position, ev.price, ev.position.comment, "비상손절", ev.profit)
         current = {p.ticket: p for p in self._positions()}
         self._expire_unlisted()
-        waiting = {p.ticket for p in self.unlisted.values()}
+        waiting = {h.pos.ticket for h in self.unlisted.values()}
         for ticket, p in list(self.known_positions.items()):
             if ticket not in current and ticket not in waiting:
                 self._record("closed_by_server", p, None, p.comment, "서버측 청산(비상손절 등 추정)", None)
@@ -154,26 +165,49 @@ class Engine:
 
     # ------------------------------------------------------------------
     def _positions(self) -> list[Position]:
-        """봇 포지션 조회. 목록에 나타난 새 포지션은 대기에서 뺀다."""
-        positions = self.broker.positions(self.cfg.magic)
+        """봇 포지션 조회. 목록에 나타난 새 포지션은 대기에서 뺀다. 실패하면 대기 시간을 처음부터 다시 잰다."""
+        try:
+            positions = self.broker.positions(self.cfg.magic)
+        except Exception:
+            for hold in self.unlisted.values():
+                hold.missing_since = None
+            raise
         self._listed(positions)
         return positions
 
     def _listed(self, positions: list[Position]) -> None:
-        for key, w in list(self.unlisted.items()):
-            # 응답에 티켓이 없었으면 종목과 방향으로 찾는다 (주문할 때 그 종목에 보유 포지션이 없었다)
-            if any(p.ticket == w.ticket if w.ticket else (p.symbol, p.direction) == (w.symbol, w.direction)
-                   for p in positions):
-                del self.unlisted[key]
-                self._missing_since.pop(key, None)
+        for key, hold in list(self.unlisted.items()):
+            w = hold.pos
+            for p in positions:
+                # 티켓을 모르면 종목과 방향이 같고 지금까지 목록에 없던 포지션을 이 주문의 것으로 본다
+                if p.ticket == w.ticket if w.ticket else (
+                    (p.symbol, p.direction) == (w.symbol, w.direction) and p.ticket not in self._seen
+                ):
+                    del self.unlisted[key]
+                    self.known_positions[p.ticket] = p
+                    if hold.exit_strategy:  # 기다리는 동안 난 반대 신호를 실제 티켓으로 이어간다
+                        self.pending_exits[p.ticket] = (p, hold.exit_strategy, key)
+                    if not hold.confirmed:
+                        log.warning("[%s] 결과를 몰랐던 진입 주문의 포지션 확인: %s #%s", key, p.symbol, p.ticket)
+                    break
+        self._seen.update(p.ticket for p in positions)
 
     def _expire_unlisted(self) -> None:
-        """포지션 조회에 성공한 뒤에만 부른다. 너무 오래 안 보이면 청산된 것으로 기록하고 진입 보류를 푼다."""
+        """사이클 첫 포지션 조회에 성공한 뒤에만 부른다. 연달아 성공한 조회에서 너무 오래 안 보이면 보류를 푼다."""
         now = self.clock()
-        for key, p in list(self.unlisted.items()):
-            if now - self._missing_since.setdefault(key, now) <= APPEAR_TIMEOUT:
+        # 재접속 실패 등으로 사이클이 통째로 빠진 동안에는 조회가 없었으므로 그 시간을 세지 않는다
+        gap = self._last_checked is None or now - self._last_checked > max(30.0, 3 * self.cfg.poll_seconds)
+        self._last_checked = now
+        for key, hold in list(self.unlisted.items()):
+            if hold.missing_since is None or gap:
+                hold.missing_since = now
+            if now - hold.missing_since <= APPEAR_TIMEOUT:
                 continue
-            del self.unlisted[key], self._missing_since[key]
+            del self.unlisted[key]
+            p = hold.pos
+            if not hold.confirmed:  # 거부됐거나 체결되지 않은 주문. 포지션이 있었다고 볼 근거가 없다
+                log.info("[%s] 결과를 몰랐던 진입 주문의 포지션이 %.0f초 넘게 안 보여 진입 보류를 풉니다", key, APPEAR_TIMEOUT)
+                continue
             self.known_positions.pop(p.ticket, None)
             self._record(
                 "closed_by_server", p, None, p.comment,
@@ -181,8 +215,8 @@ class Engine:
                 "MT5 에서 직접 확인하세요", None, key=key,
             )
 
-    def _unlisted_for(self, sc: SymbolConfig, symbol: str) -> Position | None:
-        return next((p for p in self.unlisted.values() if sc.owns_symbol(p.symbol, symbol)), None)
+    def _unlisted_for(self, sc: SymbolConfig, symbol: str) -> UnlistedEntry | None:
+        return next((h for h in self.unlisted.values() if sc.owns_symbol(h.pos.symbol, symbol)), None)
 
     def _ref_symbol(self) -> str:
         sc = self.cfg.symbols[0]
@@ -214,7 +248,8 @@ class Engine:
         )
 
         mine = [p for p in self._positions() if sc.owns_symbol(p.symbol, symbol)]
-        waiting = self._unlisted_for(sc, symbol)  # 방금 진입했으나 목록에 아직 없는 포지션
+        hold = self._unlisted_for(sc, symbol)
+        waiting = hold.pos if hold else None  # 진입 주문을 보냈으나 목록에 아직 없는 포지션
 
         # 새 봉이 완성됐을 때만 신호 판단
         bar_time = df.index[-1]
@@ -240,7 +275,9 @@ class Engine:
             sig = signals[name]
             if (p.direction > 0 and bool(sig["exit_long"])) or (p.direction < 0 and bool(sig["exit_short"])):
                 # 목록에 없는 포지션은 지금 닫을 수 없으므로 대기 목록에 넣어, 나타나는 사이클에 청산한다
-                if p is waiting or not self._close(p, name, "반대 신호", key=sc.key):
+                if p is waiting and not p.ticket:
+                    hold.exit_strategy = name  # 티켓을 알게 되면 대기 목록에 넣는다
+                elif p is waiting or not self._close(p, name, "반대 신호", key=sc.key):
                     self.pending_exits[p.ticket] = (p, name, sc.key)
                 elif p is pos:
                     pos = None
@@ -374,6 +411,9 @@ class Engine:
             if volume <= 0:
                 return False
         self._ordered.add(sc.key)
+        # 거부·무응답·예외여도 체결됐을 수 있으므로 보내기 전에 보류를 건다
+        hold = UnlistedEntry(Position(0, symbol, direction, volume, price, sl, 0.0, strategy))
+        self.unlisted[sc.key] = hold
         res = self.broker.open_position(symbol, direction, volume, sl, self.cfg.magic, strategy)
         if not res.ok:
             self._notify_error(f"[{sc.key}] {symbol} {DIR_NAME[direction]} 진입 실패: {res.message}")
@@ -382,7 +422,8 @@ class Engine:
                        res.price or price, res.sl or sl, 0.0, strategy)
         if res.ticket:
             self.known_positions[res.ticket] = pos
-        self.unlisted[sc.key] = pos
+            self._seen.add(res.ticket)
+        hold.pos, hold.confirmed = pos, True
         self._record("open", pos, pos.price_open, strategy, reason, None, key=sc.key)
         return True
 

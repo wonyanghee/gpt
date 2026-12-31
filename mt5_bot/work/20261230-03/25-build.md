@@ -74,3 +74,67 @@
 ## 감독관에게
 - **남은 중복 진입 경로**: 진입 주문이 예외로 끝났지만 실제로는 체결됐고 목록에도 늦게 보이면, 다음 새 봉에서 또 진입한다(일반 진입으로 재현). B 가 성공 응답으로 한정돼 고치지 않았다. 같은 보류를 예외에도 걸면 막을 수 있다. 응답이 없는 경우(`order_send` 가 None)도 `broker.py` 가 거부로 돌려주므로 같다(코드 읽기).
 - 공통 규칙의 "실행해도 되는 것" 목록에 `check_mt5.py` 가 없다. 그래서 명령으로 실행하지 않고, 가짜 모듈을 넣어 함수로만 돌렸다. 목록에 넣을지 정해 달라.
+
+## 보완 1회차
+
+근거: `00-order.md` 개정 1 (M~Q), `30-verify.md` 문제 1~5. 앞의 "바꾼 것"과 "동작 세부" 중 아래와 다른 내용은 이 절이 우선한다.
+
+### 앞 내용의 정정
+"회복된 첫 조회에서 바로 풀리지 않게 하려는 것"이라고 적었지만, 첫 조회부터 실패한 경우에만 맞았다. 한 번 성공한 뒤 실패가 이어지면 바로 풀렸다(검증 문제 2).
+
+### 바꾼 것
+| 파일 | 내용 | 이유 |
+|---|---|---|
+| `bot/engine.py` `_open`, `UnlistedEntry` | 주문을 보내기 직전에 보류를 건다. 성공 응답을 받으면 "확인됨"으로 바꾸고, 거부·무응답·예외면 "모름"으로 남긴다 | M |
+| `bot/engine.py` `_expire_unlisted` | "모름"인 보류는 60초가 지나면 로그만 남기고 푼다. 거래 기록과 알림은 없다 | M |
+| `bot/engine.py` `_listed` | 티켓을 모르면 종목과 방향이 같고 지금까지 목록에 없던 티켓만 연결한다. 연결된 포지션은 봇의 포지션으로 관리하고, 보류 중 난 반대 신호는 실제 티켓으로 청산을 이어간다 | M, O |
+| `bot/engine.py` `_positions`, `_expire_unlisted` | 엔진의 포지션 조회가 실패하면 60초를 처음부터 다시 센다 | N |
+| `check_mt5.py` `disconnect` | 종료 처리가 실패하면 한 줄로 알리고, 연결 안내와 저장 안내까지 끝낸다 | Q |
+| `README.md` | 진입 보류 설명을 새 규칙에 맞춤 | 동작 변경 |
+
+### 동작 세부 (지시서에 없어 정한 것)
+- **사이클이 통째로 빠진 시간도 세지 않는다.** 재접속에 실패하면 실행 루프가 엔진을 부르지 않아, 엔진에는 조회 실패가 아니라 시간 공백으로만 보인다. 성공한 첫 조회 사이가 30초와 `poll_seconds` 3배 중 큰 값을 넘으면 처음부터 다시 센다. 실행 루프는 코드만 읽었다.
+  - 이보다 짧은 공백은 연달아 성공한 것으로 센다.
+  - 모든 사이클이 계속 이 값보다 오래 걸리면 진입 보류가 풀리지 않는다. 사이클 간격이 정상으로 돌아오면 풀리고, 청산은 그동안에도 된다.
+- **손익 계산 안의 포지션 조회 실패는 다시 세는 조건에 넣지 않았다.** 거래 내역 조회 실패와 구분할 수 없어서다. 그 사이클에는 진입이 막힌다.
+- 브로커가 주문을 보내기 전에 거절한 경우(손절가 무효 등)도 엔진은 구분하지 못하므로 똑같이 60초 보류한다.
+
+### 테스트
+`tests/test_entry_hold.py` 242건, `tests/test_check_mt5.py` 52건.
+- M `test_unfilled_entry_is_held_for_60s_and_released_silently`, `test_released_hold_does_not_resend_the_failed_entry`, `test_filled_entry_without_success_answer_is_managed_when_it_appears`, `test_position_seen_only_in_the_middle_of_a_cycle_is_still_recorded_when_closed`
+- N `test_outage_restarts_the_60_seconds`(조회 실패, 사이클 빠짐 × 60·100초), `test_mid_cycle_query_failure_also_restarts_the_60_seconds`, `test_hold_ends_with_a_long_poll_interval`
+- O `test_exit_signal_during_hold_is_kept_for_every_answer`(응답 4종), `test_unknown_ticket_is_not_linked_to_another_position`(방향, 종목, 전에 본 티켓), `test_very_late_position_of_an_earlier_entry_is_not_taken_for_the_new_one`
+- P `test_next_hold_counts_from_the_beginning`
+- Q `test_failing_shutdown_does_not_hide_the_result`(점검 완료, 연결 실패)
+- 조합 `test_no_duplicate_and_no_lost_exit`: 일반·재진입 × 응답 4종 × 체결 여부 × 지연 0·25·55초 × 70초 조회 실패 4가지 = 192건
+
+1회차에 만든 테스트 중 바꾼 것
+- `test_failed_entry_does_not_start_a_hold` 삭제: M 과 반대되는 기대였다. 위 M 테스트가 대신한다.
+- `test_entry_resumes_on_next_bar_after_rejected_reopen` → `test_new_bar_right_after_rejected_reopen_is_held_then_resumes`: 거부 뒤 60초는 보류, 그 뒤 새 봉에서 진입.
+- 60초 관련 테스트 일부: 시계를 한 번에 건너뛰지 않고 10초씩 사이클을 돌리게 했다. 공백을 세지 않는 규칙 때문이다.
+
+### 그 밖의 확인 (스크래치 사본, 저장소에 넣지 않음)
+- 결함 16종을 하나씩 넣어 모두 테스트가 실패함. 처음에는 14종만 잡아 테스트 2건을 추가했다.
+- 무작위 시험: 실제 `MT5Broker` + 가짜 MT5, 200회 × 300사이클. 진입 응답(정상, 거부, 무응답, 예외, 티켓 없음 × 체결 여부), 지연 0~55초, 끊김 최대 12사이클, 사이클 공백, 청산 거부, 월물 변경을 섞음.
+
+| | 진입 주문 | 중복 보유 사이클 | 중복 "서버측 청산" | 안 풀린 보류 | 다른 `magic` 청산 |
+|---|---|---|---|---|---|
+| 1회차 코드 | 15,272 | 4,354 | 0 | 0 | 0 |
+| 보완 후 | 9,770 | 0 | 0 | 0 | 0 |
+
+### 자동 검사
+- tools/check.py 결과: 통과 (616건, 데모 115건 / 27건, 안전장치)
+- 기준값 변경: 없음
+- 작업 시작 전 코드와 데모 비교: `--export` JSON 이 바이트까지 같고, 거래 기록 231행이 `time` 열을 빼고 같음
+
+### 리스크에 영향이 있는 부분
+- **거부된 진입 뒤에도 약 70초 동안 그 종목에 진입하지 않는다.** 15분봉의 일반 진입은 다음 새 봉 전에 풀린다. 롤오버 재진입이 봉 끝 무렵에 거부되면 바로 다음 봉의 신호를 놓칠 수 있다.
+- 주문 내용, 손절가, 수량, 설정 검증은 건드리지 않았다. 진입을 자동으로 다시 보내지 않는다.
+
+### 남은 한계
+- 포지션이 60초 넘게 늦게 나타나면 중복 진입할 수 있다(지시서에서 제외). 티켓을 모르는 진입이면 보류 중 난 반대 신호도 60초가 지나면 이어지지 않는다.
+- 성공 응답 없이 체결된 진입은 `trades.csv` 에 진입 행이 없고 청산 행만 남는다. 전에도 같았다. 포지션이 확인되면 로그에만 남긴다.
+- 실제 MT5 에서는 확인하지 못했다. 위 결과는 모두 가짜 모듈로 얻은 것이다.
+
+### 감독관에게
+- 성공 응답 없이 체결된 진입을 거래 기록이나 알림에 남길지 정해 달라. 지시서에 없어 넣지 않았다. 운영 분석에서 진입과 청산을 티켓으로 짝지을 때 진입 행이 빠진다.

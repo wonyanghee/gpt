@@ -386,6 +386,13 @@ def watch(rep: Report, mt5, seconds: float) -> None:
         time.sleep(min(WATCH_STEP, left))
 
 
+def disconnect(rep: Report, broker: MT5Broker) -> None:
+    try:
+        broker.shutdown()
+    except Exception as exc:
+        rep.line(f"MT5 연결 종료 실패: {type(exc).__name__}. 위 점검 결과에는 영향이 없습니다")
+
+
 def connect(rep: Report, terminal_path: str) -> MT5Broker | None:
     broker = None
     try:
@@ -399,7 +406,7 @@ def connect(rep: Report, terminal_path: str) -> MT5Broker | None:
     except Exception as exc:  # 오류 문구에 계좌 번호가 들어갈 수 있어 종류만 적는다
         reason = f"{type(exc).__name__} (환경변수 MT5_LOGIN 은 숫자여야 합니다)"
     if broker is not None:
-        broker.shutdown()
+        disconnect(rep, broker)
     rep.line(f"\n연결 실패: {reason}\n\n{HELP}")
     return None
 
@@ -456,7 +463,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     finally:
         if broker is not None:
-            broker.shutdown()
+            disconnect(rep, broker)
         if rep.file:
             print(f"저장한 파일: {rep.path}")
         rep.close()
