@@ -54,6 +54,7 @@ def test_signal_only_evaluated_once_per_bar(tmp_path):
     strat = FakeStrategy(entry=1)
     engine, broker, _ = make_engine(tmp_path, make_cfg(), strat)
     engine.run_once()
+    engine.run_once()  # 새 포지션이 목록에 보인 것을 확인
     broker.open_positions.clear()
     engine.run_once()  # 같은 봉 → 재진입 안 함
     assert broker.open_positions == []
@@ -123,6 +124,7 @@ def test_order_rejection_is_notified(tmp_path):
 def test_server_side_close_detected(tmp_path):
     engine, broker, notifier = make_engine(tmp_path, make_cfg(), FakeStrategy(entry=1))
     engine.run_once()
+    engine.run_once()  # 새 포지션이 목록에 보인 것을 확인
     broker.open_positions.clear()  # 서버에서 SL 체결됐다고 가정
     engine.run_once()
     assert any("서버측 청산" in m for m in notifier.messages)

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import logging
 import math
+import time
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import date, datetime
 
@@ -19,6 +21,7 @@ from .strategies import Strategy, make_strategy
 log = logging.getLogger(__name__)
 
 DIR_NAME = {1: "매수", -1: "매도"}
+APPEAR_TIMEOUT = 60.0  # 성공한 진입 주문의 포지션이 목록에 나타나기를 기다리는 시간(초)
 
 
 def fmt_price(x: float) -> str:
@@ -67,11 +70,13 @@ class Engine:
         notifier: Notifier,
         trade_log: TradeLog,
         strategies: dict[str, dict[str, Strategy]] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ):
         self.cfg = cfg
         self.broker = broker
         self.notifier = notifier
         self.trade_log = trade_log
+        self.clock = clock
         self.strategies = strategies or {
             sc.key: {name: make_strategy(name, cfg.params_for(sc, name)) for name in sc.strategies}
             for sc in cfg.symbols
@@ -84,20 +89,27 @@ class Engine:
         # 조회가 잠깐 비어도 재시도를 잃지 않게, 안 보인다고 지우지 않는다. 조회에 있는 티켓만 청산하므로 안전하다.
         self.pending_exits: dict[int, tuple[Position, str, str]] = {}
         self._close_tried: set[int] = set()  # 이번 사이클에 청산을 시도한 티켓 (한 사이클에 한 번만)
+        # 진입 주문은 성공했으나 포지션 목록에 아직 안 보이는 것: 종목 key → 포지션. 보일 때까지 그 종목의 진입만 보류한다
+        self.unlisted: dict[str, Position] = {}
+        self._missing_since: dict[str, float] = {}  # 종목 key → 성공한 조회에서 처음 안 보인 시각
+        self._ordered: set[str] = set()  # 이번 사이클에 진입 주문을 보낸 종목 key (결과와 무관)
         self._last_halted = False  # 마지막으로 손익 확인에 성공했을 때 한도 정지 상태였는가
 
     # ------------------------------------------------------------------
     def run_once(self) -> None:
-        magic = self.cfg.magic
         self._close_tried.clear()
+        self._ordered.clear()
 
         # 1) 드라이런 비상손절 처리 / 실서버에서 사라진 포지션 감지
         for ev in self.broker.check_stops():
             self.known_positions.pop(ev.position.ticket, None)
+            self._listed([ev.position])
             self._record("stop", ev.position, ev.price, ev.position.comment, "비상손절", ev.profit)
-        current = {p.ticket: p for p in self.broker.positions(magic)}
+        current = {p.ticket: p for p in self._positions()}
+        self._expire_unlisted()
+        waiting = {p.ticket for p in self.unlisted.values()}
         for ticket, p in list(self.known_positions.items()):
-            if ticket not in current:
+            if ticket not in current and ticket not in waiting:
                 self._record("closed_by_server", p, None, p.comment, "서버측 청산(비상손절 등 추정)", None)
                 self.known_positions.pop(ticket)
         self.known_positions.update(current)
@@ -141,6 +153,37 @@ class Engine:
                 self._notify_error(f"[{sc.key}] 오류: {exc}")
 
     # ------------------------------------------------------------------
+    def _positions(self) -> list[Position]:
+        """봇 포지션 조회. 목록에 나타난 새 포지션은 대기에서 뺀다."""
+        positions = self.broker.positions(self.cfg.magic)
+        self._listed(positions)
+        return positions
+
+    def _listed(self, positions: list[Position]) -> None:
+        for key, w in list(self.unlisted.items()):
+            # 응답에 티켓이 없었으면 종목과 방향으로 찾는다 (주문할 때 그 종목에 보유 포지션이 없었다)
+            if any(p.ticket == w.ticket if w.ticket else (p.symbol, p.direction) == (w.symbol, w.direction)
+                   for p in positions):
+                del self.unlisted[key]
+                self._missing_since.pop(key, None)
+
+    def _expire_unlisted(self) -> None:
+        """포지션 조회에 성공한 뒤에만 부른다. 너무 오래 안 보이면 청산된 것으로 기록하고 진입 보류를 푼다."""
+        now = self.clock()
+        for key, p in list(self.unlisted.items()):
+            if now - self._missing_since.setdefault(key, now) <= APPEAR_TIMEOUT:
+                continue
+            del self.unlisted[key], self._missing_since[key]
+            self.known_positions.pop(p.ticket, None)
+            self._record(
+                "closed_by_server", p, None, p.comment,
+                f"서버측 청산(비상손절 등 추정). 진입 뒤 {APPEAR_TIMEOUT:.0f}초 넘게 포지션 목록에 안 보여 진입 보류를 풉니다. "
+                "MT5 에서 직접 확인하세요", None, key=key,
+            )
+
+    def _unlisted_for(self, sc: SymbolConfig, symbol: str) -> Position | None:
+        return next((p for p in self.unlisted.values() if sc.owns_symbol(p.symbol, symbol)), None)
+
     def _ref_symbol(self) -> str:
         sc = self.cfg.symbols[0]
         if sc.key not in self.active_symbols:
@@ -148,7 +191,6 @@ class Engine:
         return self.active_symbols[sc.key]
 
     def _process_symbol(self, sc: SymbolConfig, entry_block: str, reopen: bool) -> None:
-        magic = self.cfg.magic
         symbol = self.broker.resolve_symbol(sc)
         prev_active = self.active_symbols.get(sc.key)
         self.active_symbols[sc.key] = symbol
@@ -171,7 +213,8 @@ class Engine:
             else None
         )
 
-        mine = [p for p in self.broker.positions(magic) if sc.owns_symbol(p.symbol, symbol)]
+        mine = [p for p in self._positions() if sc.owns_symbol(p.symbol, symbol)]
+        waiting = self._unlisted_for(sc, symbol)  # 방금 진입했으나 목록에 아직 없는 포지션
 
         # 새 봉이 완성됐을 때만 신호 판단
         bar_time = df.index[-1]
@@ -192,11 +235,12 @@ class Engine:
         old_contracts = [p for p in mine if p.symbol != symbol]  # 롤오버 청산이 아직 안 된 이전 월물
 
         # 반대 신호 청산. 이전 월물은 이 표시가 있으면 늦게 청산돼도 재진입하지 않는다
-        for p in old_contracts + ([pos] if pos is not None else []):
+        for p in old_contracts + [p for p in (pos, waiting) if p is not None]:
             name = p.comment if p.comment in signals else sc.strategies[0]
             sig = signals[name]
             if (p.direction > 0 and bool(sig["exit_long"])) or (p.direction < 0 and bool(sig["exit_short"])):
-                if not self._close(p, name, "반대 신호", key=sc.key):
+                # 목록에 없는 포지션은 지금 닫을 수 없으므로 대기 목록에 넣어, 나타나는 사이클에 청산한다
+                if p is waiting or not self._close(p, name, "반대 신호", key=sc.key):
                     self.pending_exits[p.ticket] = (p, name, sc.key)
                 elif p is pos:
                     pos = None
@@ -206,6 +250,9 @@ class Engine:
             return
         if old_contracts or any(p.ticket in self.pending_exits for p in mine):
             log.info("[%s] 청산되지 않은 포지션이 있어 진입 보류", sc.key)
+            return
+        if waiting is not None or sc.key in self._ordered:
+            log.info("[%s] 방금 보낸 진입 주문의 포지션을 확인하기 전이라 진입 보류", sc.key)
             return
         if entry_block:
             log.info("[%s] %s 진입 보류", sc.key, entry_block)
@@ -238,7 +285,7 @@ class Engine:
     def _roll_over(self, sc: SymbolConfig, symbol: str, reopen: bool) -> None:
         """선물 롤오버: 이전 월물 포지션을 청산하고 (옵션) 새 월물로 같은 방향 재진입."""
         def held() -> list[Position]:
-            return [p for p in self.broker.positions(self.cfg.magic) if sc.owns_symbol(p.symbol, symbol)]
+            return [p for p in self._positions() if sc.owns_symbol(p.symbol, symbol)]
 
         closed = []
         for p in [p for p in held() if p.symbol != symbol]:
@@ -255,6 +302,9 @@ class Engine:
             what = "이전 월물" if any(p.symbol != symbol for p in remaining) else "새 월물"
             self._notify_error(f"[{sc.key}] {what} 포지션이 있어 {symbol} 롤오버 재진입을 하지 않습니다")
             return
+        if self._unlisted_for(sc, symbol) is not None:
+            self._notify_error(f"[{sc.key}] 앞서 진입한 포지션을 확인하기 전이라 {symbol} 롤오버 재진입을 하지 않습니다")
+            return
         try:
             df = self.broker.get_rates(symbol, sc.timeframe, sc.history_bars)
             a = float(atr(df, self.cfg.risk.sl_atr_period).iloc[-1])
@@ -265,7 +315,14 @@ class Engine:
         if len(closed) > 1:
             self._notify_error(f"[{sc.key}] 이전 월물 포지션 {len(closed)}개 중 1개만 {symbol} 로 재진입합니다 (종목당 1포지션)")
         p = closed[0]
-        self._open(sc, symbol, p.direction, a, p.comment or sc.strategies[0], "롤오버 재진입", volume=p.volume)
+        try:
+            self._open(sc, symbol, p.direction, a, p.comment or sc.strategies[0], "롤오버 재진입", volume=p.volume)
+        except Exception as exc:
+            if sc.key not in self._ordered:  # 주문을 보내기 전의 오류
+                raise
+            # 체결됐을 수 있다. 신규 진입만 막고(_ordered) 이 종목의 나머지 처리는 계속한다
+            log.exception("[%s] 롤오버 재진입 주문 중 오류", sc.key)
+            self._notify_error(f"[{sc.key}] {symbol} 롤오버 재진입 주문 결과를 알 수 없습니다. MT5 에서 확인하세요: {exc}")
 
     # ------------------------------------------------------------------
     def _in_session(self, sc: SymbolConfig, symbol: str) -> bool:
@@ -316,6 +373,7 @@ class Engine:
             volume = self._volume(sc, symbol, direction, price, sl)
             if volume <= 0:
                 return False
+        self._ordered.add(sc.key)
         res = self.broker.open_position(symbol, direction, volume, sl, self.cfg.magic, strategy)
         if not res.ok:
             self._notify_error(f"[{sc.key}] {symbol} {DIR_NAME[direction]} 진입 실패: {res.message}")
@@ -324,6 +382,7 @@ class Engine:
                        res.price or price, res.sl or sl, 0.0, strategy)
         if res.ticket:
             self.known_positions[res.ticket] = pos
+        self.unlisted[sc.key] = pos
         self._record("open", pos, pos.price_open, strategy, reason, None, key=sc.key)
         return True
 

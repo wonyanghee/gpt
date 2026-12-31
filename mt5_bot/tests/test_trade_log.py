@@ -114,6 +114,7 @@ def test_closed_by_server_row_has_key(tmp_path):
     broker = cfd_broker()
     engine = make_engine(tmp_path, broker, FakeStrategy(entry=1))
     engine.run_once()
+    engine.run_once()  # 새 포지션이 목록에 보인 것을 확인
     broker.open_positions.clear()
     engine.run_once()
     row = read(tmp_path / "trades.csv")[-1]
