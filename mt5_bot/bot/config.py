@@ -148,6 +148,27 @@ def _symbol_from_dict(d: dict) -> SymbolConfig:
     return sc
 
 
+def _check_daily_max_loss_pct(value: object) -> None:
+    """0 이상 100 미만의 숫자만 허용한다 (0 = 한도 끔).
+
+    음수나 nan 은 엔진에서 "한도 끔"과 똑같이 동작하므로 시작 전에 거부한다.
+    """
+    is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
+    if is_number and 0 <= value < 100:  # nan, ±inf 는 여기서 걸러진다
+        return
+    if value is None:
+        shown = "빈 값(null)"
+    elif isinstance(value, bool):
+        shown = str(value).lower()
+    else:
+        shown = repr(value)
+    hint = "손실이라도 음수 부호(-) 없이 적으세요. " if is_number and value < 0 else ""
+    raise ConfigError(
+        f"risk.daily_max_loss_pct 값이 잘못됐습니다: {shown}. {hint}"
+        "0 이상 100 미만의 숫자를 따옴표나 % 없이 적습니다 (예: 3.0 = 시작 잔고의 3% 손실, 한도를 끄려면 0)"
+    )
+
+
 def config_from_dict(raw: dict, base_dir: Path | None = None) -> BotConfig:
     base_dir = base_dir or Path.cwd()
     mode = raw.get("mode", {}) or {}
@@ -175,6 +196,7 @@ def config_from_dict(raw: dict, base_dir: Path | None = None) -> BotConfig:
     except TypeError as exc:
         raise ConfigError(f"risk 설정 오류: {exc}") from exc
 
+    _check_daily_max_loss_pct(risk.daily_max_loss_pct)
     if risk.sizing not in ("fixed", "risk_pct"):
         raise ConfigError("risk.sizing 은 fixed 또는 risk_pct 여야 합니다")
     if not 0 < risk.risk_per_trade_pct <= 10:

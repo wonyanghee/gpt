@@ -17,6 +17,7 @@ mt5:
 
 risk:
   daily_max_loss_pct: 3.0          # 오늘 손익(실현+평가)이 시작잔고의 -3% 이하면 그날 신규 진입 중단
+                                   # 음수 부호 없이 양수로 적는다 (0 이상 100 미만), 0 이면 끔. 그 밖의 값은 설정 오류로 거부
   close_all_on_daily_limit: false  # true 면 한도 도달 시 봇 포지션 전량 청산
   sl_atr_mult: 3.0                 # 비상 손절 = 진입가 -/+ ATR x 3 (서버에 SL 로 걸림)
   sl_atr_period: 14                # 선물 롤오버 재진입 시 손절 계산용 ATR 기간
